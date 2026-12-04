@@ -63,7 +63,7 @@ class DriveClient(
         }.use { response ->
             // 列出与下载之间文件被删掉：当作不存在，下一次条件写会按「新建」走
             if (response.code == 404) return null
-            if (!response.isSuccessful) throw httpError(response.code)
+            if (!response.isSuccessful) throw httpError(response)
             val bytes = withContext(Dispatchers.IO) {
                 val body = response.body
                 if (limit == null) {
@@ -110,7 +110,7 @@ class DriveClient(
             if (response.code == 412) {
                 throw WebDavClient.WebDavException(412, "Google Drive 上的备份已被其他设备更新")
             }
-            if (!response.isSuccessful) throw httpError(response.code)
+            if (!response.isSuccessful) throw httpError(response)
             response.header(ETAG)
         }
     }
@@ -133,7 +133,7 @@ class DriveClient(
         return execute { token ->
             Request.Builder().url(url).header("Authorization", "Bearer $token").get().build()
         }.use { response ->
-            if (!response.isSuccessful) throw httpError(response.code)
+            if (!response.isSuccessful) throw httpError(response)
             val text = withContext(Dispatchers.IO) { response.body.string() }
             json.decodeFromString<AboutResponse>(text).user?.emailAddress?.takeIf { it.isNotBlank() }
         }
@@ -160,7 +160,7 @@ class DriveClient(
         return execute { token ->
             Request.Builder().url(url).header("Authorization", "Bearer $token").post(body).build()
         }.use { response ->
-            if (!response.isSuccessful) throw httpError(response.code)
+            if (!response.isSuccessful) throw httpError(response)
             response.header(ETAG)
         }
     }
@@ -185,7 +185,7 @@ class DriveClient(
         return execute { token ->
             Request.Builder().url(url).header("Authorization", "Bearer $token").get().build()
         }.use { response ->
-            if (!response.isSuccessful) throw httpError(response.code)
+            if (!response.isSuccessful) throw httpError(response)
             val text = withContext(Dispatchers.IO) { response.body.string() }
             json.decodeFromString<FileListResponse>(text).files.firstOrNull()?.let {
                 RemoteFile(it.id, it.version, it.modifiedTime, it.size?.toLongOrNull())
@@ -200,7 +200,7 @@ class DriveClient(
             Request.Builder().url(url).header("Authorization", "Bearer $token").get().build()
         }.use { response ->
             if (response.code == 404) return null
-            if (!response.isSuccessful) throw httpError(response.code)
+            if (!response.isSuccessful) throw httpError(response)
             val text = withContext(Dispatchers.IO) { response.body.string() }
             val entry = json.decodeFromString<FileEntry>(text)
             RemoteFile(entry.id, entry.version, entry.modifiedTime, entry.size?.toLongOrNull(), response.header(ETAG))
@@ -227,12 +227,27 @@ class DriveClient(
         return response
     }
 
-    private fun httpError(code: Int): IOException = when (code) {
-        403 -> IOException("Google Drive 拒绝访问（HTTP 403）：请确认 Drive API 已启用，或稍后再试")
-        404 -> IOException("在 Google Drive 里找不到备份文件（HTTP 404）")
-        429, 503 -> IOException("Google 服务正忙（HTTP $code），稍后再试")
-        in 500..599 -> IOException("Google 服务出错了（HTTP $code），稍后再试")
-        else -> IOException("Google Drive 请求失败（HTTP $code）")
+    /**
+     * 把 Google 的拒绝原因原样带出来：只报状态码就是让用户猜 —— 同样是 403，
+     * API 没启用、权限不足、配额超限、应用未获授权的处理方式完全不同。
+     * 响应体读不到或不是标准错误体时退回不带细节的文案。
+     */
+    private fun httpError(response: Response): IOException {
+        val code = response.code
+        val detail = runCatching {
+            val err = json.decodeFromString<GoogleErrorResponse>(response.body.string()).error
+            val reason = err?.errors?.firstOrNull()?.reason?.takeIf { it.isNotBlank() }
+            val message = err?.message?.takeIf { it.isNotBlank() }?.take(160)
+            listOfNotNull(reason, message).joinToString("：").takeIf { it.isNotBlank() }
+        }.getOrNull()
+        val suffix = detail?.let { "（$it）" }.orEmpty()
+        return when (code) {
+            403 -> IOException("Google Drive 拒绝访问（HTTP 403）$suffix")
+            404 -> IOException("在 Google Drive 里找不到备份文件（HTTP 404）$suffix")
+            429, 503 -> IOException("Google 服务正忙（HTTP $code），稍后再试$suffix")
+            in 500..599 -> IOException("Google 服务出错了（HTTP $code），稍后再试$suffix")
+            else -> IOException("Google Drive 请求失败（HTTP $code）$suffix")
+        }
     }
 
     /** path 在 WebDAV 那边是「目录/文件名」；Drive 这边只有文件名（appDataFolder 里没有子目录） */
@@ -250,6 +265,18 @@ class DriveClient(
         /** Drive 的 int64 在 JSON 里是字符串 */
         val size: String? = null,
     )
+
+    @Serializable
+    private data class GoogleErrorResponse(val error: GoogleError? = null)
+
+    @Serializable
+    private data class GoogleError(
+        val message: String? = null,
+        val errors: List<GoogleErrorDetail> = emptyList(),
+    )
+
+    @Serializable
+    private data class GoogleErrorDetail(val reason: String? = null, val message: String? = null)
 
     @Serializable
     private data class AboutResponse(val user: UserEntry? = null)
