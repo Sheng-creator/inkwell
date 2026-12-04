@@ -7,7 +7,7 @@ import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
 /**
- * WebDAV 备份载荷：书架元数据 + 阅读进度 + 书源 + 净化规则 + 应用/阅读设置。
+ * WebDAV 备份载荷：书架元数据 + 阅读进度 + 书源 + 净化规则 + 书签 + 笔记 + 应用/阅读设置。
  * 不含书籍文件与正文缓存 —— 本地书的文件不上传，换设备要重新导入。
  *
  * 老版本的备份文件没有后加的字段，反序列化时按默认值补上（ignoreUnknownKeys + 默认值），
@@ -28,6 +28,10 @@ data class BackupPayload(
     val appSettings: BackupSettings? = null,
     /** 阅读时长，按「设备 + 日期 + 书」一行。合并规则见 [BackupReadingStat] */
     val readingStats: List<BackupReadingStat> = emptyList(),
+    /** 书签，按 id 对齐、updatedAt LWW（墓碑见 [BackupBookmark.deletedAt]）。老备份没有此键 → 空 */
+    val bookmarks: List<BackupBookmark> = emptyList(),
+    /** 笔记，合并规则同书签。老备份没有此键 → 空 */
+    val notes: List<BackupNote> = emptyList(),
 )
 
 /**
@@ -175,6 +179,49 @@ data class BackupBook(
     val removedFromShelf: Boolean = false,
 )
 
+/**
+ * 书签，与本地 BookmarkEntity 一一对应。位置是 (章, 章内字符偏移)，与阅读进度同一套坐标。
+ *
+ * [deletedAt] 是软删除墓碑（删除时刻，null = 未删）。本地删书签是打标记不删行
+ * （softDelete 同时把 updatedAt 顶到删除时刻），所以合并**不用为它开特例**：
+ * 删除就是一次普通的 updatedAt 更新，LWW 自然裁决 —— 墓碑不进载荷的话，
+ * 删除根本传不出去，远端那份活副本下次同步又会被当成新增补回来（同 [BackupBook.deleted]）。
+ */
+@Serializable
+data class BackupBookmark(
+    val id: String,
+    val bookId: String,
+    val chapterIndex: Int = 0,
+    val charOffset: Int = 0,
+    val chapterTitle: String = "",
+    val excerpt: String = "",
+    val createdAt: Long = 0,
+    val updatedAt: Long = 0,
+    /** 软删除墓碑，语义见类注释 */
+    val deletedAt: Long? = null,
+)
+
+/** 笔记：锚在选区上的一段话，与本地 NoteEntity 一一对应。坐标是原文坐标，墓碑语义同 [BackupBookmark.deletedAt] */
+@Serializable
+data class BackupNote(
+    val id: String,
+    val bookId: String,
+    val chapterIndex: Int = 0,
+    /** 选区起点（原文坐标，含） */
+    val charOffsetStart: Int = 0,
+    /** 选区终点（原文坐标，不含） */
+    val charOffsetEnd: Int = 0,
+    val chapterTitle: String = "",
+    /** 选中的原文 */
+    val excerpt: String = "",
+    /** 用户写下的话 */
+    val noteText: String = "",
+    val createdAt: Long = 0,
+    val updatedAt: Long = 0,
+    /** 软删除墓碑，语义见 [BackupBookmark.deletedAt] */
+    val deletedAt: Long? = null,
+)
+
 @Serializable
 data class BackupSource(
     val id: String,
@@ -245,6 +292,11 @@ object BackupMerger {
         /** 合并后要上传的设置（取较新的那份） */
         val mergedReaderSettings: BackupSettings?,
         val mergedAppSettings: BackupSettings?,
+        /** 合并后的全部书签/笔记，与其中与本地不同的条目（需要写回本地） */
+        val bookmarks: List<BackupBookmark> = emptyList(),
+        val changedBookmarks: List<BackupBookmark> = emptyList(),
+        val notes: List<BackupNote> = emptyList(),
+        val changedNotes: List<BackupNote> = emptyList(),
     )
 
     fun merge(local: BackupPayload, remote: BackupPayload): MergeResult {
@@ -300,6 +352,14 @@ object BackupMerger {
         }
         val changedRss = mergedRss.filter { it != localRss[it.id] }
 
+        val localBookmarks = local.bookmarks.associateBy { it.id }
+        val mergedBookmarks = mergeByUpdatedAt(local.bookmarks, remote.bookmarks, { it.id }, { it.updatedAt })
+        val changedBookmarks = mergedBookmarks.filter { it != localBookmarks[it.id] }
+
+        val localNotes = local.notes.associateBy { it.id }
+        val mergedNotes = mergeByUpdatedAt(local.notes, remote.notes, { it.id }, { it.updatedAt })
+        val changedNotes = mergedNotes.filter { it != localNotes[it.id] }
+
         val localStats = local.readingStats.associateBy { it.key }
         val mergedStats = mergeReadingStats(local.readingStats, remote.readingStats)
         val changedStats = mergedStats.filter { it != localStats[it.key] }
@@ -324,7 +384,37 @@ object BackupMerger {
             mergedAppSettings = appWinner,
             readingStats = mergedStats,
             changedReadingStats = changedStats,
+            bookmarks = mergedBookmarks,
+            changedBookmarks = changedBookmarks,
+            notes = mergedNotes,
+            changedNotes = changedNotes,
         )
+    }
+
+    /**
+     * 按 id 对齐、updatedAt 大者胜的整条 LWW（书签/笔记共用，规则与书源一致）：
+     * 一条记录的字段绑在一起裁，不逐字段拼 —— 位置、摘录、正文是同一次编辑的产物，
+     * 拼出来会是一条谁都没写过的东西。墓碑（deletedAt）就在胜出行里，不开特例：
+     * 删除时 updatedAt 已被顶到删除时刻（见 [BackupBookmark]），墓碑赢了删除就成立，
+     * 之后有更新的编辑赢了就自然复活。打平时取本地，免得每次同步来回覆盖。
+     */
+    private fun <T> mergeByUpdatedAt(
+        local: List<T>,
+        remote: List<T>,
+        id: (T) -> String,
+        updatedAt: (T) -> Long,
+    ): List<T> {
+        val localById = local.associateBy(id)
+        val remoteById = remote.associateBy(id)
+        return (localById.keys + remoteById.keys).map { key ->
+            val l = localById[key]
+            val r = remoteById[key]
+            when {
+                l == null -> r!!
+                r == null -> l
+                else -> if (updatedAt(r) > updatedAt(l)) r else l
+            }
+        }
     }
 
     /** 同一行（设备 + 日期 + 书）取较大值；只有一边有的原样保留。理由见 [BackupReadingStat] */

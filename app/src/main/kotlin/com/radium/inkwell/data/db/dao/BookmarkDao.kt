@@ -20,6 +20,18 @@ interface BookmarkDao {
     @Query("SELECT * FROM bookmarks WHERE bookId = :bookId ORDER BY chapterIndex ASC, charOffset ASC, createdAt ASC")
     suspend fun getForBook(bookId: String): List<BookmarkEntity>
 
+    /** 全库含墓碑（同步快照用：快照是全库而不是单本），排序稳定便于比对 */
+    @Query("SELECT * FROM bookmarks ORDER BY bookId ASC, chapterIndex ASC, charOffset ASC, createdAt ASC")
+    suspend fun getAll(): List<BookmarkEntity>
+
+    /** 按 id 取一行（含墓碑）；同步写回时要在事务里按最新行裁决，不能盲信合并快照 */
+    @Query("SELECT * FROM bookmarks WHERE id = :id")
+    suspend fun getById(id: String): BookmarkEntity?
+
+    /** 书签最近一次改动的时间（含墓碑）；空表为 0。同步「两边都没动就跳过」的本地一侧（见 WebDavRepository.syncLocked） */
+    @Query("SELECT COALESCE(MAX(updatedAt), 0) FROM bookmarks")
+    suspend fun lastChangeAt(): Long
+
     @Upsert
     suspend fun upsert(bookmark: BookmarkEntity)
 

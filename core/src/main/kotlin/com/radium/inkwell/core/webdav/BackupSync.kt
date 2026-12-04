@@ -141,6 +141,7 @@ class BackupSync(
         replaceRules = merged.replaceRules, rssSources = merged.rssSources,
         readerSettings = merged.mergedReaderSettings, appSettings = merged.mergedAppSettings,
         readingStats = merged.readingStats,
+        bookmarks = merged.bookmarks, notes = merged.notes,
     )
 
     private fun sameContent(a: BackupPayload, b: BackupPayload): Boolean =
@@ -150,5 +151,7 @@ class BackupSync(
             a.replaceRules.associateBy { it.id } == b.replaceRules.associateBy { it.id } &&
             a.rssSources.associateBy { it.id } == b.rssSources.associateBy { it.id } &&
             a.readerSettings == b.readerSettings && a.appSettings == b.appSettings &&
-            a.readingStats.associateBy { it.key } == b.readingStats.associateBy { it.key }
+            a.readingStats.associateBy { it.key } == b.readingStats.associateBy { it.key } &&
+            a.bookmarks.associateBy { it.id } == b.bookmarks.associateBy { it.id } &&
+            a.notes.associateBy { it.id } == b.notes.associateBy { it.id }
 }

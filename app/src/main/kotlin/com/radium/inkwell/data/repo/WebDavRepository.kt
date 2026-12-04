@@ -2,6 +2,8 @@ package com.radium.inkwell.data.repo
 
 import com.radium.inkwell.core.source.BookSourceTypes
 import com.radium.inkwell.core.webdav.BackupBook
+import com.radium.inkwell.core.webdav.BackupBookmark
+import com.radium.inkwell.core.webdav.BackupNote
 import com.radium.inkwell.core.webdav.BackupSync
 import com.radium.inkwell.core.webdav.BackupMerger
 import com.radium.inkwell.core.webdav.BackupPayload
@@ -28,8 +30,12 @@ import androidx.room3.withWriteTransaction
 import com.radium.inkwell.data.db.InkwellDb
 import com.radium.inkwell.data.db.dao.BookDao
 import com.radium.inkwell.data.db.dao.BookSourceDao
+import com.radium.inkwell.data.db.dao.BookmarkDao
 import com.radium.inkwell.data.db.dao.ChapterDao
+import com.radium.inkwell.data.db.dao.NoteDao
 import com.radium.inkwell.data.db.entity.BookEntity
+import com.radium.inkwell.data.db.entity.BookmarkEntity
+import com.radium.inkwell.data.db.entity.NoteEntity
 import com.radium.inkwell.data.db.entity.BookSourceEntity
 import com.radium.inkwell.data.db.entity.BookType
 import com.radium.inkwell.data.db.entity.ReplaceRuleEntity
@@ -62,6 +68,8 @@ class WebDavRepository(
     private val chapterDao: ChapterDao,
     private val sourceDao: BookSourceDao,
     private val rssDao: com.radium.inkwell.data.db.dao.RssSourceDao,
+    private val bookmarkDao: BookmarkDao,
+    private val noteDao: NoteDao,
     private val cache: ChapterContentCache,
     private val prefs: WebDavPrefs,
     private val readerPrefs: ReaderPrefs,
@@ -419,7 +427,7 @@ class WebDavRepository(
     }
 
     /**
-     * 本地会进备份的东西最近一次改动的时间：书架（含进度）、书源、净化规则、订阅源、两份设置。
+     * 本地会进备份的东西最近一次改动的时间：书架（含进度）、书源、净化规则、订阅源、书签、笔记、两份设置。
      *
      * 当「版本」用，按相等比（见 [syncLocked]）：任何一笔新写入，时间戳只要比现有的都新，这个值就变。
      * 盲区只剩系统时间被往回调之后的写入（新时间戳比已有的旧）—— 那种情况等时间走过来，或下一次手动同步。
@@ -428,6 +436,7 @@ class WebDavRepository(
     private suspend fun localChangeAt(): Long = maxOf(
         maxOf(bookDao.lastChangeAt(), sourceDao.lastChangeAt()),
         maxOf(replaceRules.lastChangeAt(), rssDao.lastChangeAt()),
+        maxOf(bookmarkDao.lastChangeAt(), noteDao.lastChangeAt()),
         maxOf(appPrefs.updatedAt(), readerPrefs.updatedAt()),
         readingStats.lastChangeAt(),
     )
@@ -516,6 +525,11 @@ class WebDavRepository(
             readerSettings = readerSettings.copy(bookLayouts = readerSettings.bookLayouts.filterKeys { it !in nativeBookIds }),
             appSettings = appPrefs.exportForBackup(),
             readingStats = readingStats.exportForBackup().filterNot { it.bookId in nativeBookIds },
+            // 书签/笔记不按书的类型过滤：它们是纯用户标注，原生通道（NativeBackup）里没有它们的位置，
+            // 在这里滤掉就永远同步不出去。书行本身经哪条通道到达不影响按 bookId 挂载；
+            // 书还没到时先落一条孤儿标注也无害（列表都按书查，书不在就看不见）。
+            bookmarks = bookmarkDao.getAll().map { it.toBackupBookmark() },
+            notes = noteDao.getAll().map { it.toBackupNote() },
         )
     }
 
@@ -552,6 +566,28 @@ class WebDavRepository(
                 applySyncedRss(rssDao.getById(r.id), r)?.let {
                     rssDao.upsertAll(listOf(it))
                     n++
+                }
+            }
+            merged.changedBookmarks.forEach { b ->
+                // 同规则/书目：拿事务里的最新行裁决。快照之后本地又改过（updatedAt 更大）就保留本地，
+                // 别让合并结果里的旧值盖回去再随下一次上传扩散出去。墓碑也要落地（理由同书目）。
+                val existing = bookmarkDao.getById(b.id)
+                if (existing == null || b.updatedAt > existing.updatedAt) {
+                    val entity = b.toBookmarkEntity()
+                    if (entity != existing) {
+                        bookmarkDao.upsert(entity)
+                        n++
+                    }
+                }
+            }
+            merged.changedNotes.forEach { note ->
+                val existing = noteDao.getById(note.id)
+                if (existing == null || note.updatedAt > existing.updatedAt) {
+                    val entity = note.toNoteEntity()
+                    if (entity != existing) {
+                        noteDao.upsert(entity)
+                        n++
+                    }
                 }
             }
             n
@@ -648,6 +684,32 @@ class WebDavRepository(
 private fun BookSourceEntity.toBackupSource() = BackupSource(
     id = id, name = name, enabled = enabled, json = json, updatedAt = updatedAt,
     sortOrder = sortOrder, groupName = groupName, deleted = deleted,
+)
+
+private fun BookmarkEntity.toBackupBookmark() = BackupBookmark(
+    id = id, bookId = bookId, chapterIndex = chapterIndex, charOffset = charOffset,
+    chapterTitle = chapterTitle, excerpt = excerpt, createdAt = createdAt,
+    updatedAt = updatedAt, deletedAt = deletedAt,
+)
+
+private fun BackupBookmark.toBookmarkEntity() = BookmarkEntity(
+    id = id, bookId = bookId, chapterIndex = chapterIndex, charOffset = charOffset,
+    chapterTitle = chapterTitle, excerpt = excerpt, createdAt = createdAt,
+    updatedAt = updatedAt, deletedAt = deletedAt,
+)
+
+private fun NoteEntity.toBackupNote() = BackupNote(
+    id = id, bookId = bookId, chapterIndex = chapterIndex,
+    charOffsetStart = charOffsetStart, charOffsetEnd = charOffsetEnd,
+    chapterTitle = chapterTitle, excerpt = excerpt, noteText = noteText,
+    createdAt = createdAt, updatedAt = updatedAt, deletedAt = deletedAt,
+)
+
+private fun BackupNote.toNoteEntity() = NoteEntity(
+    id = id, bookId = bookId, chapterIndex = chapterIndex,
+    charOffsetStart = charOffsetStart, charOffsetEnd = charOffsetEnd,
+    chapterTitle = chapterTitle, excerpt = excerpt, noteText = noteText,
+    createdAt = createdAt, updatedAt = updatedAt, deletedAt = deletedAt,
 )
 
 private fun BookEntity.toBackupBook() = BackupBook(
