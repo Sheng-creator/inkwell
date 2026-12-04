@@ -11,6 +11,7 @@ import com.radium.inkwell.data.db.InkwellDb
 import com.radium.inkwell.data.prefs.ReaderPrefs
 import com.radium.inkwell.data.prefs.WebDavPrefs
 import com.radium.inkwell.data.repo.BookRepository
+import com.radium.inkwell.data.repo.BookmarkRepository
 import com.radium.inkwell.data.repo.BookSourceRepository
 import com.radium.inkwell.data.repo.ChapterContentCache
 import com.radium.inkwell.data.repo.AutoSourceSwitcher
@@ -47,6 +48,7 @@ val appModule = module {
     single { get<InkwellDb>().rssSourceDao() }
     single { get<InkwellDb>().readingStatDao() }
     single { get<InkwellDb>().rssArticleDao() }
+    single { get<InkwellDb>().bookmarkDao() }
     single {
         val context = androidContext()
         com.radium.inkwell.data.repo.ReadingStatsRepository(get(), get(), get()) {
@@ -163,6 +165,7 @@ val appModule = module {
     single { SourceReadHealth(get<InkwellDb>().sourceReadHealthDao()) }
     single { BookSourceRepository(get(), get(), get(), get()) }
     single { ReplaceRuleRepository(get()) }
+    single { BookmarkRepository(get()) }
     single { com.radium.inkwell.data.repo.LocalFolderScanner(androidContext()) }
     single { com.radium.inkwell.data.repo.LocalFolderLibrary(androidContext(), get(), get()) }
     single { NetBookRepository(get(), get(), get(), get(), get(), get(), get<WebDavRepository>()::nativeAnchor) }
@@ -175,7 +178,7 @@ val appModule = module {
 
     viewModel { BookshelfViewModel(get(), get(), get(), get(), get(), get(), get(), get()) }
     viewModel { (bookId: String) ->
-        ReaderViewModel(bookId, get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get())
+        ReaderViewModel(bookId, get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get())
     }
     viewModel { SearchViewModel(get(), get(), get(), get()) }
     viewModel { (results: List<com.radium.inkwell.core.source.SearchResult>) ->

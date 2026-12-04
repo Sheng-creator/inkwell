@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.layout.ContentScale
 import coil3.compose.AsyncImage
+import com.radium.inkwell.data.db.entity.BookmarkEntity
 import com.radium.inkwell.data.repo.ReaderBackgroundStore
 import com.radium.inkwell.ui.components.AppAlertDialog
 import com.radium.inkwell.ui.components.AppIcons
@@ -174,6 +175,10 @@ internal fun ReaderMenu(
     pageUi: ReaderPageUi,
     toc: StateFlow<List<TocItem>>,
     tocRule: StateFlow<BookTocRule>,
+    bookmarks: StateFlow<List<BookmarkEntity>>,
+    onAddBookmark: () -> Unit,
+    onDeleteBookmark: (String) -> Unit,
+    onGotoBookmark: (BookmarkEntity) -> Unit,
     onApplyTocRule: suspend (BookTocRule) -> Unit,
     onExit: () -> Unit,
     onGotoChapter: (Int) -> Unit,
@@ -205,6 +210,7 @@ internal fun ReaderMenu(
     pageBackdrop: LayerBackdrop? = null,
 ) {
     var showToc by remember { mutableStateOf(false) }
+    var showBookmarks by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf<SettingsSlider?>(null) }
     var showMore by remember { mutableStateOf(false) }
@@ -222,13 +228,14 @@ internal fun ReaderMenu(
     LaunchedEffect(visible) {
         if (!visible) {
             showToc = false
+            showBookmarks = false
             showSettings = false
             dragging = null
             showMore = false
         }
     }
-    LaunchedEffect(showToc, showSettings) {
-        onReaderSheetOpen(showToc || showSettings)
+    LaunchedEffect(showToc, showBookmarks, showSettings) {
+        onReaderSheetOpen(showToc || showBookmarks || showSettings)
     }
 
     // 菜单这一层靠**色阶 + 毛玻璃**跟纸面分开，不靠阴影和蒙层：
@@ -270,6 +277,7 @@ internal fun ReaderMenu(
                         enabled = visible &&
                             !scrollMode &&
                             !showToc &&
+                            !showBookmarks &&
                             !showSettings &&
                             overlay.sourceCandidates == null,
                         slopPx = slopPx,
@@ -350,6 +358,20 @@ internal fun ReaderMenu(
                                 expanded = showMore,
                                 onDismissRequest = { showMore = false },
                                 items = buildList {
+                                    add(
+                                        AppMenuItem(
+                                            text = "添加书签",
+                                            enabled = !pageUi.loading && pageUi.page != null &&
+                                                !overlay.changingSource && !overlay.autoChanging,
+                                            onClick = onAddBookmark,
+                                        ),
+                                    )
+                                    add(
+                                        AppMenuItem(
+                                            text = "书签",
+                                            onClick = { showBookmarks = true },
+                                        ),
+                                    )
                                     add(
                                         AppMenuItem(
                                             text = "整本翻译",
@@ -445,6 +467,17 @@ internal fun ReaderMenu(
             // 目录跳章立即关菜单，不等面板退场，以免延迟翻到目标章。
             onSelect = { showToc = false; onGotoTocEntry(it); onDismiss() },
             onApplyRule = onApplyTocRule,
+        )
+    }
+
+    if (showBookmarks) {
+        val bookmarkItems by bookmarks.collectAsStateWithLifecycle()
+        ReaderBookmarksSheet(
+            bookmarks = bookmarkItems,
+            onDismiss = { showBookmarks = false },
+            // 与目录跳章一样立即关菜单，不等面板退场
+            onSelect = { showBookmarks = false; onGotoBookmark(it); onDismiss() },
+            onDelete = onDeleteBookmark,
         )
     }
 

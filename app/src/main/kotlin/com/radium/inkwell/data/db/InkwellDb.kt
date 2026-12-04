@@ -6,6 +6,7 @@ import androidx.room3.migration.Migration
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.execSQL
 import com.radium.inkwell.data.db.dao.BookDao
+import com.radium.inkwell.data.db.dao.BookmarkDao
 import com.radium.inkwell.data.db.dao.BookSourceDao
 import com.radium.inkwell.data.db.dao.BookSourceHitDao
 import com.radium.inkwell.data.db.dao.ChapterDao
@@ -15,6 +16,7 @@ import com.radium.inkwell.data.db.dao.RssSourceDao
 import com.radium.inkwell.data.db.dao.ReadingStatDao
 import com.radium.inkwell.data.db.dao.SourceReadHealthDao
 import com.radium.inkwell.data.db.entity.BookEntity
+import com.radium.inkwell.data.db.entity.BookmarkEntity
 import com.radium.inkwell.data.db.entity.BookSourceEntity
 import com.radium.inkwell.data.db.entity.BookSourceHitEntity
 import com.radium.inkwell.data.db.entity.ChapterEntity
@@ -35,8 +37,9 @@ import com.radium.inkwell.data.db.entity.SourceReadHealthEntity
         ReadingStatEntity::class,
         RssArticleEntity::class,
         SourceReadHealthEntity::class,
+        BookmarkEntity::class,
     ],
-    version = 27,
+    version = 28,
     exportSchema = true,
 )
 abstract class InkwellDb : RoomDatabase() {
@@ -49,8 +52,27 @@ abstract class InkwellDb : RoomDatabase() {
     abstract fun readingStatDao(): ReadingStatDao
     abstract fun rssArticleDao(): RssArticleDao
     abstract fun sourceReadHealthDao(): SourceReadHealthDao
+    abstract fun bookmarkDao(): BookmarkDao
 
     companion object {
+        /**
+         * 书签重新落库（beta.26 撤掉过一轮）：这次带软删墓碑（deletedAt），为多端同步预留。
+         * 纯新增表，老数据一行不动。
+         *
+         * 语句**逐字照抄** Room 按实体生成的建表代码，理由同 [MIGRATION_18_19]。
+         */
+        val MIGRATION_27_28 = object : Migration(27, 28) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `bookmarks` (`id` TEXT NOT NULL, `bookId` TEXT NOT NULL, " +
+                        "`chapterIndex` INTEGER NOT NULL, `charOffset` INTEGER NOT NULL, `chapterTitle` TEXT NOT NULL, " +
+                        "`excerpt` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                        "`deletedAt` INTEGER, PRIMARY KEY(`id`))",
+                )
+                connection.execSQL("CREATE INDEX IF NOT EXISTS `idx_bookmarks_bookId` ON `bookmarks` (`bookId`)")
+            }
+        }
+
         val MIGRATION_26_27 = object : Migration(26, 27) {
             override suspend fun migrate(connection: SQLiteConnection) {
                 connection.execSQL("ALTER TABLE replace_rule ADD COLUMN matchSimplified INTEGER NOT NULL DEFAULT 0")
@@ -416,6 +438,7 @@ abstract class InkwellDb : RoomDatabase() {
             MIGRATION_24_25,
             MIGRATION_25_26,
             MIGRATION_26_27,
+            MIGRATION_27_28,
         )
     }
 }

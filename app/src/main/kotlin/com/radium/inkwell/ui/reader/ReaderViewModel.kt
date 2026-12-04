@@ -14,6 +14,7 @@ import com.radium.inkwell.core.util.VolumeChapterTitle
 import com.radium.inkwell.data.db.dao.BookSourceHitDao
 import com.radium.inkwell.data.db.dao.ChapterDao
 import com.radium.inkwell.data.db.entity.BookEntity
+import com.radium.inkwell.data.db.entity.BookmarkEntity
 import com.radium.inkwell.data.db.entity.BookSourceHitEntity
 import com.radium.inkwell.data.db.entity.BookType
 import com.radium.inkwell.data.db.entity.ChapterEntity
@@ -29,6 +30,7 @@ import com.radium.inkwell.data.repo.ReadingClock
 import com.radium.inkwell.data.repo.ReadingStatsRepository
 import com.radium.inkwell.data.repo.UserFont
 import com.radium.inkwell.data.repo.BookRepository
+import com.radium.inkwell.data.repo.BookmarkRepository
 import com.radium.inkwell.data.repo.BookSourceRepository
 import com.radium.inkwell.data.repo.ChapterContentCache
 import com.radium.inkwell.data.repo.TEXT_ONLY_UPGRADE_INTERVAL_MS
@@ -345,6 +347,7 @@ class ReaderViewModel(
     private val offlineDownloader: OfflineDownloader,
     private val webDavRepo: com.radium.inkwell.data.repo.WebDavRepository,
     private val chineseConverter: IcuChineseConverter,
+    private val bookmarkRepo: BookmarkRepository,
 ) : ViewModel() {
 
     // 用已预热的真实设置播种首帧，避免进书先闪一帧浅色默认主题再切深色
@@ -372,6 +375,10 @@ class ReaderViewModel(
 
     private val _tocRule = MutableStateFlow(BookTocRule.ORIGINAL)
     internal val tocRule = _tocRule.asStateFlow()
+
+    /** 本书的书签（未删除，按位置排）。只给菜单的书签面板收集，独立一条流，理由同 [toc] */
+    val bookmarks: StateFlow<List<BookmarkEntity>> = bookmarkRepo.observeBookmarks(bookId)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     /**
      * 一次性提示（建了净化规则、换源失败、本章未净化……），由阅读页按纸张主题浮在页顶。
@@ -1053,6 +1060,63 @@ class ReaderViewModel(
         _tocRule.value != BookTocRule.ORIGINAL && (src as? LocalReaderBookSource)?.hasNestedToc != true
 
     fun gotoChapter(index: Int, charOffset: Int = 0) = gotoChapter(index, charOffset, retainScrollPage = false)
+
+    // ---------- 书签 ----------
+
+    /**
+     * 在当前位置加一个书签。位置就用进度落盘的那一个（[position]）：用户看到的这一页页首，
+     * 之后从书签跳回来走的也是同一套 (章, 偏移) 坐标（见 [gotoChapter]）。
+     */
+    fun addBookmark() {
+        val pos = position
+        val title = _state.value.chapterTitle
+        val excerpt = bookmarkExcerpt(pos)
+        viewModelScope.launch {
+            bookmarkRepo.addBookmark(bookId, pos.chapterIndex, pos.charOffset, title, excerpt)
+            messageBus.emit("已添加书签")
+        }
+    }
+
+    fun deleteBookmark(id: String) {
+        viewModelScope.launch {
+            bookmarkRepo.deleteBookmark(id)
+            messageBus.emit("已删除书签")
+        }
+    }
+
+    /**
+     * 书签摘录：位置所在段里、位置前后各约 40 字。
+     *
+     * 读分页缓存里的测量文本（= 屏幕上那一份字，见 [chapterParagraphs]），不另读章节文件。
+     * 存下的偏移是原文坐标，测量文本是展示坐标，先经 textOffsets 换算再定位段落。
+     * 位置落在章标题 / 图片上（那一段没有正文）时退而取本章第一段正文的开头；
+     * 这一章还没排进缓存就存空串 —— 书签本身的位置不受影响。
+     */
+    private fun bookmarkExcerpt(pos: ReadPosition): String {
+        val result = paginated[pos.chapterIndex] ?: return ""
+        val paragraphs = chapterParagraphs(pos.chapterIndex)
+        if (paragraphs.isEmpty()) return ""
+        val offsets = result.elementOffsets
+        val displayOffset = result.textOffsets.toDisplay(pos.charOffset)
+        var element = -1
+        for (i in paragraphs.indices) {
+            val start = offsets.getOrNull(i) ?: break
+            val end = offsets.getOrNull(i + 1) ?: Int.MAX_VALUE
+            if (displayOffset in start until end) {
+                element = i
+                break
+            }
+        }
+        val text = if (element >= 0) paragraphs[element] else ""
+        if (text.isNotBlank()) {
+            val local = (displayOffset - (offsets.getOrNull(element) ?: 0)).coerceIn(0, text.length)
+            val from = (local - BOOKMARK_EXCERPT_RADIUS).coerceAtLeast(0)
+            val to = (local + BOOKMARK_EXCERPT_RADIUS).coerceAtMost(text.length)
+            return text.substring(from, to).replace('\n', ' ').trim()
+        }
+        return paragraphs.firstOrNull { it.isNotBlank() }
+            ?.take(BOOKMARK_EXCERPT_FALLBACK_LENGTH)?.replace('\n', ' ')?.trim().orEmpty()
+    }
 
     private fun gotoChapter(index: Int, charOffset: Int, retainScrollPage: Boolean) {
         trace("chapter.request", "chapter" to index, "offset" to charOffset)
@@ -2992,6 +3056,12 @@ class ReaderViewModel(
 
         /** 进度写入防抖；离开阅读页走 [flushProgress] 兜住 */
         const val PROGRESS_DEBOUNCE_MS = 400L
+
+        /** 书签摘录取位置前后各多少字（见 [bookmarkExcerpt]） */
+        const val BOOKMARK_EXCERPT_RADIUS = 40
+
+        /** 位置所在段没正文时，摘录退取本章第一段正文的开头多少字 */
+        const val BOOKMARK_EXCERPT_FALLBACK_LENGTH = 80
 
         /** 单个书源的换源搜索超时；卡住的站点不能拖住整个面板 */
         const val SOURCE_SEARCH_TIMEOUT_MS = 30_000L
