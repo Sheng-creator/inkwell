@@ -163,6 +163,7 @@ import com.radium.inkwell.ui.components.sinkOnPress
 import com.radium.inkwell.data.prefs.BookTocRule
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
+import org.koin.compose.koinInject
 
 @Composable
 internal fun ReaderMenu(
