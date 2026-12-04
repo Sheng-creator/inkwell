@@ -13,12 +13,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import top.yukonga.miuix.kmp.icon.basic.SearchCleanup
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.input.ImeAction
@@ -29,8 +29,6 @@ import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.basic.TextFieldDefaults
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Search
 import top.yukonga.miuix.kmp.squircle.squircleBackground
 import top.yukonga.miuix.kmp.squircle.squircleBorder
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -139,7 +137,7 @@ fun SearchField(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
-                    MiuixIcons.Search,
+                    AppIcons.Search,
                     contentDescription = null,
                     Modifier.size(Dimens.iconSm),
                     tint = style.placeholder,
@@ -157,7 +155,7 @@ fun SearchField(
                         modifier = Modifier.heightIn(max = Dimens.searchFieldHeight),
                     ) {
                         Icon(
-                            MiuixIcons.Basic.SearchCleanup,
+                            AppIcons.SearchCleanup,
                             contentDescription = "清空",
                             Modifier.size(Dimens.iconSm),
                             tint = style.placeholder,
@@ -245,6 +243,9 @@ fun CompactTextArea(
     isError: Boolean = false,
     supportingText: String? = null,
     readOnly: Boolean = false,
+    minHeight: Dp = Dimens.textAreaMinHeight,
+    maxLines: Int = Int.MAX_VALUE,
+    onFocusChange: ((Boolean) -> Unit)? = null,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val style = rememberFieldStyle(interactionSource, isError = isError)
@@ -254,19 +255,21 @@ fun CompactTextArea(
             value = value,
             onValueChange = onValueChange,
             singleLine = false,
+            maxLines = maxLines,
             readOnly = readOnly,
             textStyle = textStyle,
             cursorBrush = SolidColor(style.cursor),
             interactionSource = interactionSource,
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = Dimens.textAreaMinHeight)
+                .heightIn(min = minHeight)
+                .then(if (onFocusChange == null) Modifier else Modifier.onFocusChanged { onFocusChange(it.isFocused) })
                 .fieldChrome(style, AppShapes.radiusLarge),
             decorationBox = { innerTextField ->
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .heightIn(min = Dimens.textAreaMinHeight)
+                        .heightIn(min = minHeight)
                         .padding(Dimens.gapM),
                     contentAlignment = Alignment.TopStart,
                 ) {

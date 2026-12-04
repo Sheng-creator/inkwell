@@ -2,10 +2,17 @@ package com.radium.inkwell.data.repo
 
 import com.radium.inkwell.core.model.ChapterContent
 import com.radium.inkwell.core.model.ContentElement
+import com.radium.inkwell.core.model.InlineImage
 import com.radium.inkwell.core.model.asParagraph
 import com.radium.inkwell.core.util.toHex
 import com.radium.inkwell.data.db.entity.ChapterEntity
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
@@ -119,7 +126,39 @@ class ChapterContentCache(private val root: File) {
     fun has(bookId: String, chapterUrl: String): Boolean = file(bookId, chapterUrl).isFile
 
     /** 这本书有没有任何正文缓存。全书架清理先问这一句，没有就不必去读它几千行的目录 */
-    fun hasAny(bookId: String): Boolean = bookDir(bookId).list()?.isNotEmpty() == true
+    fun hasAny(bookId: String): Boolean =
+        bookDir(bookId).list()?.any { name ->
+            name != OFFLINE_PLAN_FILE && name != TEXT_PLAN_FILE && !name.endsWith(".part")
+        } == true
+
+    internal fun readOfflinePlan(bookId: String, textOnly: Boolean = false): String? = synchronized(epochLock) {
+        offlinePlanFile(bookId, textOnly).takeIf { it.isFile }?.readText()
+    }
+
+    internal fun writeOfflinePlan(bookId: String, plan: String, epoch: Long, textOnly: Boolean = false): Boolean =
+        synchronized(epochLock) {
+            if (epoch(bookId) != epoch) return false
+            val target = offlinePlanFile(bookId, textOnly)
+            val dir = checkNotNull(target.parentFile)
+            dir.mkdirs()
+            val temporary = File.createTempFile("offline-", ".part", dir)
+            try {
+                temporary.writeText(plan)
+                Files.move(temporary.toPath(), target.toPath(), REPLACE_EXISTING, ATOMIC_MOVE)
+            } finally {
+                temporary.delete()
+            }
+            true
+        }
+
+    internal fun clearOfflinePlan(bookId: String, epoch: Long, textOnly: Boolean = false) {
+        synchronized(epochLock) {
+            if (epoch(bookId) == epoch) Files.deleteIfExists(offlinePlanFile(bookId, textOnly).toPath())
+        }
+    }
+
+    private fun offlinePlanFile(bookId: String, textOnly: Boolean) =
+        File(bookDir(bookId), if (textOnly) TEXT_PLAN_FILE else OFFLINE_PLAN_FILE)
 
     /**
      * 整本目录逐章问 [has] 的批量版：目录只列一次，之后每章算个 MD5 查集合。语义与 [has] 相同（文件在不在）。
@@ -145,7 +184,7 @@ class ChapterContentCache(private val root: File) {
     }
 
     /** 读到的一章缓存。[withImages] = 这份解析收过图（v5 起）；v4 的是只有字的那一版，见 [TEXT_ONLY_VERSION] */
-    class Entry(val content: ChapterContent, val withImages: Boolean)
+    class Entry(val content: ChapterContent, val withImages: Boolean, val lossless: Boolean)
 
     fun read(bookId: String, chapterUrl: String): ChapterContent? = readEntry(bookId, chapterUrl)?.content
 
@@ -164,6 +203,15 @@ class ChapterContentCache(private val root: File) {
         }
         val elements = lines.drop(1).mapNotNull { line ->
             when {
+                version == FORMAT_VERSION && line.startsWith(RICH_PREFIX) -> {
+                    val block = try {
+                        Json.decodeFromString<CachedText>(line.removePrefix(RICH_PREFIX))
+                    } catch (_: SerializationException) {
+                        onIncompatible?.invoke()
+                        return null
+                    }
+                    block.toContent()
+                }
                 // 转义过的普通段落：它本来长得像标记行（H1:/IMG:/---），存时加了前缀，这里先剥掉。
                 // 必须排在其它分支之前，否则又会被当成标记。
                 line.startsWith(ESCAPE) -> ContentElement.Paragraph(line.substring(ESCAPE.length))
@@ -187,16 +235,18 @@ class ChapterContentCache(private val root: File) {
         if (touched.add(f.absolutePath)) {
             f.setLastModified(System.currentTimeMillis())
         }
-        return Entry(ChapterContent(elements), withImages = version == FORMAT_VERSION)
+        return Entry(ChapterContent(elements), withImages = version != TEXT_ONLY_VERSION, lossless = version == FORMAT_VERSION)
     }
 
     /** 当前版本和旧文字版都能用于显示正文。 */
-    private fun String?.isUsable(): Boolean = this == FORMAT_VERSION || this == TEXT_ONLY_VERSION
+    private fun String?.isUsable(): Boolean = this == FORMAT_VERSION || this == IMAGE_VERSION || this == TEXT_ONLY_VERSION
 
     // ---- 正文插图 ----
 
     private fun imageFile(bookId: String, imageUrl: String): File =
         File(File(bookDir(bookId), IMAGE_DIR), key(imageUrl))
+
+    internal fun hasImage(bookId: String, imageUrl: String): Boolean = imageFile(bookId, imageUrl).length() > 0
 
     /** 读过的插图。命中同样续命（自动清理按「多久没碰过」算，见 [pruneBehindProgress]） */
     fun readImage(bookId: String, imageUrl: String): ByteArray? {
@@ -243,8 +293,12 @@ class ChapterContentCache(private val root: File) {
     fun write(bookId: String, chapterUrl: String, content: ChapterContent) {
         val body = content.elements.joinToString("\n") { el ->
             when (el) {
-                is ContentElement.Paragraph -> escapeIfAmbiguous(el.text.replace('\n', ' '))
-                is ContentElement.Heading -> "$HEAD_PREFIX${el.level}:${el.text.replace('\n', ' ')}"
+                is ContentElement.Paragraph -> if (el.inlineImages.isNotEmpty() || el.text.any { it == '\n' || it == '\r' }) {
+                    RICH_PREFIX + Json.encodeToString(CachedText(el.text, images = el.inlineImages.map(::CachedInlineImage)))
+                } else escapeIfAmbiguous(el.text)
+                is ContentElement.Heading -> if (el.text.any { it == '\n' || it == '\r' }) {
+                    RICH_PREFIX + Json.encodeToString(CachedText(el.text, level = el.level))
+                } else "$HEAD_PREFIX${el.level}:${el.text}"
                 is ContentElement.Image -> IMG_PREFIX + el.resourceId
                 ContentElement.Divider -> DIVIDER
                 // 只有订阅文章有，书的章节里不会出现；兜底存成一段，缓存格式不用为它升级
@@ -393,6 +447,8 @@ class ChapterContentCache(private val root: File) {
     }
 
     private companion object {
+        const val OFFLINE_PLAN_FILE = "offline-plan.json"
+        const val TEXT_PLAN_FILE = "text-search-plan.json"
         const val MAX_RECENT_UPGRADES = 256
         /** 同一本书两次清理之间至少隔多久，见 [claimPrune] */
         const val PRUNE_INTERVAL_MS = 12 * 60 * 60 * 1000L
@@ -417,7 +473,10 @@ class ChapterContentCache(private val root: File) {
          * 用 [ESCAPE] 打头，保证撞不上任何正文：真以 ESCAPE 开头的段落会被
          * escapeIfAmbiguous 再加一层前缀。老缓存没有这一行，读时自然对不上、当没缓存。
          */
-        const val FORMAT_VERSION = "\u0001V5"
+        // v6 preserves paragraph breaks and inline image positions when they affect the chapter projection.
+        const val FORMAT_VERSION = "\u0001V6"
+        const val IMAGE_VERSION = "\u0001V5"
+        const val RICH_PREFIX = "\u0001J"
 
         /**
          * v4 是**唯一**一个升级后照旧认的旧版本：v5 只是多收了图，字的解析和 v4 一模一样。
@@ -438,6 +497,31 @@ class ChapterContentCache(private val root: File) {
         /** 能直接当目录名的书 id：本机生成的 UUID / MD5 hex 都落在这里面，不含 `.` 与路径分隔符 */
         val SAFE_ID = Regex("[A-Za-z0-9-]+")
     }
+}
+
+@Serializable
+private data class CachedText(
+    val text: String,
+    val level: Int? = null,
+    val images: List<CachedInlineImage> = emptyList(),
+) {
+    fun toContent(): ContentElement = level?.let { ContentElement.Heading(it, text) }
+        ?: ContentElement.Paragraph(text, images.map { it.toContent() })
+}
+
+@Serializable
+private data class CachedInlineImage(
+    val offset: Int,
+    val url: String,
+    val alt: String?,
+    val spaceBefore: Boolean,
+    val spaceAfter: Boolean,
+) {
+    constructor(value: InlineImage) : this(
+        value.offset, value.image.resourceId, value.image.alt, value.spaceBefore, value.spaceAfter,
+    )
+
+    fun toContent() = InlineImage(offset, ContentElement.Image(url, alt), spaceBefore, spaceAfter)
 }
 
 /** 目录行 → 按章号对齐的地址表，喂给 [ChapterContentCache.pruneBehindProgress]。目录偶有空洞时不能用 list 位置冒充 chapter.index */

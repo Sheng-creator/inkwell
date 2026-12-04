@@ -1,23 +1,30 @@
 package com.radium.inkwell.ui.reader
 
 import top.yukonga.miuix.kmp.blur.layerBackdrop
-import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import android.app.Activity
 import android.content.ClipData
 import android.view.WindowManager
 import com.radium.inkwell.MainActivity
+import com.radium.inkwell.ui.theme.AppTheme
 import com.radium.inkwell.util.UsageLog
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.areStatusBarsVisible
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -42,6 +49,7 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import com.radium.inkwell.reader.render.TextSelection
+import com.radium.inkwell.reader.render.RenderablePage
 import com.radium.inkwell.reader.render.SelectionEnd
 import com.radium.inkwell.reader.render.moveSelectionEnd
 import com.radium.inkwell.reader.render.stepSelectionEnd
@@ -50,12 +58,17 @@ import com.radium.inkwell.reader.render.imageAt
 import com.radium.inkwell.reader.paginate.PageItem
 import com.radium.inkwell.reader.render.extendSelection
 import com.radium.inkwell.reader.render.selectWordAt
+import com.radium.inkwell.reader.render.readableSelectionText
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.ui.text.style.TextAlign
 import com.radium.inkwell.ui.components.ErrorState
+import com.radium.inkwell.ui.components.AppTextButton
+import com.radium.inkwell.ui.components.FloatingGlassBar
 import com.radium.inkwell.ui.components.LocalBarBackdrop
+import com.radium.inkwell.ui.components.rememberGlassBackdrop
+import com.radium.inkwell.ui.theme.AppThemes
 import com.radium.inkwell.ui.components.AppAlertDialog
 import com.radium.inkwell.ui.components.AppLoadingIndicator
 import androidx.compose.runtime.snapshotFlow
@@ -78,7 +91,10 @@ import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import com.radium.inkwell.ui.components.Dimens
@@ -101,6 +117,7 @@ import com.radium.inkwell.reader.measure.ComposeTextMeasureFacade
 import com.radium.inkwell.data.repo.ReaderFontStore
 import com.radium.inkwell.reader.paginate.LayoutSpec
 import com.radium.inkwell.reader.paginate.PageSpec
+import com.radium.inkwell.reader.paginate.RaisedReaderHeader
 import com.radium.inkwell.util.KeyEventBus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -125,12 +142,15 @@ private const val READER_TOAST_MS = 1_800L
 private const val PAGE_GLASS_LINGER_MS = 600L
 
 private data class ScrollSelectionTarget(val page: PageSpec, val offsetY: Float)
+private data class SelectionTranslation(val selection: TextSelection, val page: RenderablePage?, val text: String)
 
 /** 弹层宿主与正文共用窗口，供阅读设置局部取样。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ReaderScreen(
     bookId: String,
     onExit: () -> Unit,
+    onOpenTranslationModels: () -> Unit,
     viewModel: ReaderViewModel,
 ) = Scaffold(Modifier.fillMaxSize(), containerColor = Color.Transparent) {
     val pageUi by viewModel.page.collectAsStateWithLifecycle()
@@ -140,8 +160,49 @@ fun ReaderScreen(
     val overlay by viewModel.overlay.collectAsStateWithLifecycle()
     val speech = viewModel.speech
     val speechState by speech.state.collectAsStateWithLifecycle()
+    val speechPosition by speech.position.collectAsStateWithLifecycle()
     val readerContext = LocalContext.current
     var showSpeechSheet by rememberSaveable { mutableStateOf(false) }
+    var showTextSearch by rememberSaveable { mutableStateOf(false) }
+    var selection by remember { mutableStateOf<TextSelection?>(null) }
+    var selectionTranslation by remember { mutableStateOf<SelectionTranslation?>(null) }
+    val translationSelection = selectionTranslation?.takeIf {
+        it.selection == selection && it.page?.spec == pageUi.page?.spec && it.page?.measured == pageUi.page?.measured
+    }?.text
+    var translationExpanded by remember(selectionTranslation) { mutableStateOf(false) }
+    var showSelectionTranslationSettings by remember { mutableStateOf(false) }
+    var showTranslationSettings by rememberSaveable { mutableStateOf(false) }
+    var translationLayout by rememberSaveable(bookId) { mutableStateOf(ReaderTranslationLayout.ORIGINAL) }
+    val bilingual = translationLayout != ReaderTranslationLayout.ORIGINAL
+    val translationModal = showTranslationSettings || (showSelectionTranslationSettings && translationSelection != null)
+    val splitSentences = translationLayout == ReaderTranslationLayout.INTERLEAVED
+    val bilingualParts = remember(translationLayout, pageUi.page?.spec, pageUi.page?.measured) {
+        if (bilingual) pageUi.page.bilingualParts(splitSentences) else emptyList()
+    }
+    val visibleTranslations = remember(bilingualParts, translationLayout) {
+        bilingualParts.translationBlocks(translationLayout)
+    }
+    val visibleTexts = remember(visibleTranslations, translationSelection) {
+        translationSelection?.let(::listOf) ?: visibleTranslations.map { it.text }
+    }
+    val nextTexts = remember(translationLayout, pageUi.nextPage?.spec, pageUi.nextPage?.measured) {
+        if (bilingual) pageUi.nextPage.bilingualParts(splitSentences).translationBlocks(translationLayout).map { it.text } else emptyList()
+    }
+    val readerTranslation = rememberReaderTranslation(bilingual || translationModal || translationSelection != null, visibleTexts, nextTexts)
+    var menuSheetOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(menuSheetOpen, showTextSearch, translationModal) {
+        viewModel.setReaderSheetOpen(menuSheetOpen || showTextSearch || translationModal)
+    }
+    val showOverlayBars = overlay.menuVisible || showSpeechSheet || showTextSearch || translationModal
+    val showRaisedHeader = !WindowInsets.areStatusBarsVisible
+    val motion = AppTheme.motionScheme
+    val menuProgress = animateFloatAsState(
+        targetValue = if (overlay.menuVisible) 1f else 0f,
+        animationSpec = if (overlay.menuVisible) motion.defaultEffectsSpec() else motion.fastEffectsSpec(),
+        label = "readerMenuChapterTitle",
+    )
+    val scrollTransitionLoading = pageUi.loading && pageUi.scrollTransitionLoading &&
+        session.settings.flipAnimation == FlipAnimation.SCROLL
     var miniPlayerHeight by remember { mutableStateOf(0.dp) }
     val speechInset = if (speechState.active && miniPlayerHeight > 0.dp) miniPlayerHeight + Dimens.gapS else 0.dp
     LaunchedEffect(speechState.active) {
@@ -149,20 +210,27 @@ fun ReaderScreen(
     }
     val speechChapter = speechState.chapter?.index
     val speechParagraph = speechState.paragraph
-    val speechOffset = speechState.chapterOffset
-    LaunchedEffect(speechChapter, speechOffset, speechState.status) {
-        if (speechChapter != null && speechOffset != null && speechState.status != SpeechStatus.LOADING) {
-            viewModel.followSpeech(speechChapter, speechOffset)
+    LaunchedEffect(speechPosition, speechState.status) {
+        speechPosition?.takeIf { speechState.status != SpeechStatus.LOADING }?.let {
+            viewModel.followSpeech(it.chapterIndex, it.charOffset)
         }
     }
     val speechSelection = speechParagraph?.takeIf {
         speechChapter == pageUi.chapterIndex && speechState.status != SpeechStatus.LOADING
     }
         ?.let { TextSelection(it.elementIndex, 0, it.text.length, it.text) }
+    val textMatch by viewModel.textMatch.collectAsStateWithLifecycle()
+    val searchDestination by viewModel.textSearchDestination.collectAsStateWithLifecycle()
+    val onSearchResultPage = searchDestination?.isOnPage(pageUi.page?.spec) == true
+    val readingHighlight = textMatch?.takeIf { it.position.chapterIndex == pageUi.chapterIndex }?.selection
+        ?: speechSelection
     val density = LocalDensity.current
     val fontFamilyResolver = LocalFontFamilyResolver.current
     val keyBus = koinInject<KeyEventBus>()
     val flipController = remember { FlipController() }
+    val requestReaderFlip = rememberUpdatedState<(FlipDirection) -> Unit> {
+        if (bilingual) viewModel.flip(it) else flipController.requestFlip(it)
+    }
 
     // 阅读纸张跟 App 的日夜走：算出此刻生效的是日间还是夜间，喂给 ViewModel 切日/夜槽。
     val appPrefs = koinInject<com.radium.inkwell.data.prefs.AppPrefs>()
@@ -190,14 +258,15 @@ fun ReaderScreen(
      *
      * 但挖孔在哪，**窗口本来就知道** —— 我们是从书架页导航进来的，insets 老早派发过；
      * 晚一帧的只是 Compose 在这棵新子树里的那次分发。所以首帧直接问 window 要
-     * （[rootDisplayCutout]，同步），之后以 Compose 的响应式值为准 —— 旋转、折叠、
+     * （同步），之后以 Compose 的响应式值为准 —— 旋转、折叠、
      * 分屏时它会自己更新，不必去猜什么时候该让缓存失效。
      *
      * 两者一致时（绝大多数情况）视口从头到尾没变过，压根不会有第二次排版。
      */
     val view = LocalView.current
     val windowSize = LocalWindowInfo.current.containerSize
-    val seed = remember(view, windowSize) { rootDisplayCutout(view) }
+    val rootInsets = remember(view, windowSize) { ViewCompat.getRootWindowInsets(view) }
+    val seed = rootInsets?.getInsets(WindowInsetsCompat.Type.displayCutout())
 
     val live = WindowInsets.displayCutout
     val layoutDirection = LocalLayoutDirection.current
@@ -207,7 +276,22 @@ fun ReaderScreen(
     val t = live.getTop(density)
     val r = live.getRight(density, layoutDirection)
     val b = live.getBottom(density)
-    val cutout = if (l == 0 && t == 0 && r == 0 && b == 0) seed else IntInsets(l, t, r, b)
+    val cutout = if (l == 0 && t == 0 && r == 0 && b == 0 && seed != null) {
+        IntInsets(seed.left, seed.top, seed.right, seed.bottom)
+    } else {
+        IntInsets(l, t, r, b)
+    }
+    // 菜单临时显示系统栏时，正文仍按用户设置排版。这里读可见时的高度，避免来回重排。
+    val statusBarTop = WindowInsets.statusBarsIgnoringVisibility.getTop(density).takeIf { it > 0 }
+        ?: rootInsets?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.statusBars())?.top ?: 0
+    val statusArea = remember(view, windowSize, cutout, statusBarTop) {
+        val displayCutout = ViewCompat.getRootWindowInsets(view)?.displayCutout
+        ReaderStatusArea(
+            statusBarTop,
+            displayCutout?.boundingRects.orEmpty().map { IntRect(it.left, it.top, it.right, it.bottom) },
+            displayCutout?.waterfallInsets?.top ?: 0,
+        )
+    }
 
     // 视口 = **整个窗口**（边到边）。挖孔不再从视口里扣掉，而是折进正文边距（见下）——
     // 这样正文页与卷页都铺满全屏，顶部不再留一条状态栏/挖孔高度的空带（卷页时会露出来）。
@@ -215,9 +299,12 @@ fun ReaderScreen(
 
     // 页眉页脚小字的行高：分页给那两条带的预留按它兜底（见 pageInfoTextStyle）
     val infoLineHeight = pageInfoTextStyle().lineHeight
-    val spec = remember(viewport, session.settings, density, cutout, infoLineHeight, speechInset) {
+    val spec = remember(viewport, session.settings, density, cutout, infoLineHeight, speechInset, statusArea, layoutDirection) {
         if (viewport.width <= 0 || viewport.height <= 0) null
-        else buildLayoutSpec(viewport, session.settings, density, cutout, infoLineHeight, with(density) { speechInset.toPx() })
+        else buildLayoutSpec(
+            viewport, session.settings, density, cutout, infoLineHeight, with(density) { speechInset.toPx() },
+            statusArea, layoutDirection,
+        )
     }
     // 快速调字号时让旧页面按旧尺寸显示，等重排完成再一起换正文和排版参数。
     val layout = pageUi.layout ?: spec
@@ -233,7 +320,7 @@ fun ReaderScreen(
     LaunchedEffect(Unit) {
         keyBus.flipEvents.collect {
             UsageLog.event("reader.input.volume", "direction" to it.name)
-            flipController.requestFlip(it)
+            requestReaderFlip.value(it)
         }
     }
     DisposableEffect(Unit) {
@@ -258,16 +345,23 @@ fun ReaderScreen(
         }
     }
 
-    var selection by remember { mutableStateOf<TextSelection?>(null) }
     var anchor by remember { mutableStateOf<TextSelection?>(null) }
     var scrollSelectionTarget by remember { mutableStateOf<ScrollSelectionTarget?>(null) }
+    fun updateSelection(updated: TextSelection?) {
+        if (updated != selection) {
+            selectionTranslation = null
+            showSelectionTranslationSettings = false
+        }
+        selection = updated
+    }
     fun clearSelection() {
-        selection = null
+        updateSelection(null)
         anchor = null
         scrollSelectionTarget = null
     }
     LaunchedEffect(
-        pageUi.page?.spec, spec, session.settings.flipAnimation, session.textSelectionEnabled, overlay.menuVisible,
+        pageUi.page?.spec, spec, session.settings.flipAnimation, session.settings.simplifyChinese,
+        session.textSelectionEnabled, overlay.menuVisible,
     ) {
         clearSelection()
     }
@@ -280,6 +374,7 @@ fun ReaderScreen(
         currentPage?.spec -> currentPage
         previousPage?.spec -> previousPage
         nextPage?.spec -> nextPage
+        pageUi.afterNextPage?.spec -> pageUi.afterNextPage
         else -> null
     }
     LaunchedEffect(scrollPageSpec, selectionPage?.spec) {
@@ -322,6 +417,7 @@ fun ReaderScreen(
         session.settings.flipAnimation != FlipAnimation.SCROLL &&
         !overlay.menuVisible &&
         !overlay.readerSheetOpen &&
+        !translationModal &&
         overlay.sourceCandidates == null &&
         !overlay.autoChanging &&
         pageUi.error == null &&
@@ -342,7 +438,7 @@ fun ReaderScreen(
     LaunchedEffect(Unit) {
         viewModel.animatedFlipRequests.collect {
             UsageLog.event("reader.input.auto", "direction" to it.name, "blocked" to (selection != null))
-            if (selection == null && !viewModel.overlay.value.menuVisible) flipController.requestFlip(it)
+            if (selection == null && !viewModel.overlay.value.menuVisible) requestReaderFlip.value(it)
         }
     }
 
@@ -355,12 +451,14 @@ fun ReaderScreen(
     // 否则菜单开着按返回会直接跳出阅读，用户以为只是想关掉菜单。
     // 试读未上架时再拦一层，弹出加入书架的确认。
     BackHandler(
-        enabled = !overlay.readerSheetOpen && (
+        enabled = !overlay.readerSheetOpen && !showTextSearch && !translationModal && (
             overlay.menuVisible || selection != null || overlay.sourceCandidates != null ||
                 (!session.inShelf && !addShelfPrompt)
             ),
     ) {
         when {
+            translationExpanded -> translationExpanded = false
+            translationSelection != null -> selectionTranslation = null
             selection != null -> clearSelection()
             overlay.sourceCandidates != null -> viewModel.dismissSourcePanel()
             overlay.menuVisible -> viewModel.toggleMenu()
@@ -371,24 +469,22 @@ fun ReaderScreen(
     val activity = LocalActivity.current
     BrightnessEffect((activity as? MainActivity)?.readerBrightness, session.settings.brightnessOverride)
     KeepScreenOnEffect(activity, session.settings.keepScreenOn)
-    // 阅读时隐藏系统状态栏/导航栏，呼出菜单时恢复；露出来时图标明暗跟纸走、退出阅读页还给 App 主题
-    ImmersiveEffect(
+    ReaderSystemBarsEffect(
         activity,
-        immersive = !overlay.menuVisible && !showSpeechSheet,
+        showNavigationBar = showOverlayBars,
+        showStatusBar = session.settings.showStatusBar || (showOverlayBars && !session.settings.usesRaisedHeader),
         lightPaper = !session.settings.theme.isDark,
         lightApp = MiuixTheme.colorScheme.surface.luminance() > 0.5f,
     )
 
     val paper = remember(session.settings.theme.background) { Color(session.settings.theme.background) }
-    val pageBackdrop = rememberLayerBackdrop {
-        drawRect(paper)
-        drawContent()
-    }
-    // 录图层要把整页再画一遍：滚动模式下每一帧都是一整页字。所以只在有毛玻璃露着时录（菜单、选字工具条），
-    // 收起后再录一小段给退场动画（见 PAGE_GLASS_LINGER_MS）。lingering 在亮起时就置上 ——
+    val pageBackdrop = if (session.settings.lightweightEffects) null else rememberGlassBackdrop(paper)
+    // 毛玻璃出现时把纸色和正文录到同一层，供屏幕绘制和玻璃取样。收起后再录一小段给退场动画
+    // （见 PAGE_GLASS_LINGER_MS）。lingering 在亮起时就置上 ——
     // 否则收起那一帧 needsGlass 已经是 false、lingering 还没被协程置上，录制会断一帧，栏闪一下透明。
     // 自动换源的提示胶囊也是这块玻璃：它只亮 8 秒（AUTO_CHANGED_HINT_MS），这几秒录着不值一提
-    val needsGlass = speechState.active || overlay.menuVisible || selection != null || overlay.autoChangedTo != null
+    val needsGlass = speechState.active || overlay.menuVisible || selection != null ||
+        overlay.autoChangedTo != null || onSearchResultPage
     var glassLingering by remember { mutableStateOf(false) }
     LaunchedEffect(needsGlass) {
         if (needsGlass) {
@@ -404,8 +500,7 @@ fun ReaderScreen(
             .fillMaxSize()
             .background(paper)
             // 不在这里扣挖孔 —— 页要铺满全屏（卷页才不会在顶上露出空带）。避开摄像头改由
-            // 正文边距承担（buildLayoutSpec 把 cutout 折进 margin）。阅读菜单顶栏用它自己的
-            // statusBarsPadding 让开状态栏，不受这里影响。
+            // 正文边距承担（buildLayoutSpec 把 cutout 折进 margin）。阅读菜单顶栏单独让开顶部安全区。
     ) {
         /*
          * 进书 splash：正文还没就位时，在纸面上居中显示这本书的封面。
@@ -481,7 +576,7 @@ fun ReaderScreen(
         Box(
             Modifier
                 .fillMaxSize()
-                .then(if (recordPage) Modifier.layerBackdrop(pageBackdrop) else Modifier)
+                .then(if (recordPage && pageBackdrop != null) Modifier.layerBackdrop(pageBackdrop) else Modifier)
                 // 挂在翻页容器、长按选字的父节点上：它在 Initial 阶段先看到事件，认出是自己的手势才接走
                 .quickAdjustGestures(
                     enabled = quickAdjustEnabled,
@@ -530,24 +625,12 @@ fun ReaderScreen(
                 // 头 READER_SPLASH_DELAY_MS 内纸面保持干净（连转圈都不出），让展开动画那段不被打扰；
                 // 之后仍没就位才亮出封面 + 转圈。包一层 ReaderThemeScope，让书封的表面色/圆角跟纸张
                 // 主题走，不然浅色书封压在深色纸上会打架。
-                pageUi.loading || layout == null -> ReaderThemeScope(session.settings.theme) {
+                (pageUi.loading && !scrollTransitionLoading) || layout == null -> ReaderThemeScope(session.settings.theme) {
                     // 首屏之后的再加载（跳章、失败重试、换源重载）：splash 的一次性协程早已收场、
                     // splashVisible 恒为 false，这里必须回到无条件转圈 —— 否则慢源下是长达
                     // CONTENT_TIMEOUT_MS 的纯白纸，用户只会当它卡死。splash 只属于「这本书正在打开」。
-                    // 转圈同样先让开 READER_SPLASH_DELAY_MS：本地书、已缓存的章节几十毫秒就排好，
-                    // 从前跨章时邻章没排完就会一闪转圈；等不到那么久的加载，纸面干干净净地过去。
                     if (firstContentShown) {
-                        var spinnerDue by remember { mutableStateOf(false) }
-                        LaunchedEffect(Unit) {
-                            delay(Motion.READER_SPLASH_DELAY_MS)
-                            spinnerDue = true
-                        }
-                        if (spinnerDue) {
-                            AppLoadingIndicator(
-                                modifier = Modifier.align(Alignment.Center),
-                                color = Color(session.settings.theme.textColor),
-                            )
-                        }
+                        DelayedChapterSpinner(Color(session.settings.theme.textColor), Modifier.align(Alignment.Center))
                     } else AnimatedVisibility(
                         visible = splashVisible,
                         modifier = Modifier.align(Alignment.Center),
@@ -573,6 +656,31 @@ fun ReaderScreen(
                         }
                     }
                 }
+                bilingual && pageUi.page != null && readerTranslation != null -> ReaderThemeScope(session.settings.theme) {
+                    val acceptsBodyGestures = !pageUi.loading && !menuSheetOpen && !showTextSearch && !translationModal &&
+                        !overlay.readerSheetOpen && overlay.sourceCandidates == null
+                    ReaderBilingualPage(
+                        page = checkNotNull(pageUi.page),
+                        parts = bilingualParts,
+                        translations = visibleTranslations,
+                        layout = translationLayout,
+                        spec = layout,
+                        settings = session.settings,
+                        fonts = fontRegistry,
+                        translation = readerTranslation,
+                        gesturesEnabled = acceptsBodyGestures && !overlay.menuVisible,
+                        hasPrev = pageUi.hasPrev,
+                        hasNext = pageUi.hasNext,
+                        onFlip = viewModel::flip,
+                        onMenu = viewModel::toggleMenu,
+                        onDismissMenu = if (acceptsBodyGestures && overlay.menuVisible &&
+                            session.settings.flipAnimation == FlipAnimation.SCROLL
+                        ) viewModel::dismissMenu else null,
+                        onOpenTranslationSettings = { showTranslationSettings = true },
+                        onImage = { viewModel.retryImage(it) },
+                    )
+                    PageInfoBar(pageUi, session, layout, showRaisedHeader, menuProgress)
+                }
                 // 滚动：与仿真同一套分页。越过页高就 flip，标题跟当前页走。
                 session.settings.flipAnimation == FlipAnimation.SCROLL -> {
                     val layoutLatest = rememberUpdatedState(layout)
@@ -584,44 +692,47 @@ fun ReaderScreen(
                             val page = selectionPageLatest.value ?: return@dragSelectionHandles
                             val activeLayout = layoutLatest.value
                             val y = position.y.coerceIn(scrollContentTop(activeLayout), scrollContentBottom(activeLayout))
-                            selection = page.moveSelectionEnd(selected, edge, position.x, y - target.offsetY, activeLayout)
+                            updateSelection(page.moveSelectionEnd(selected, edge, position.x, y - target.offsetY, activeLayout))
                         },
                     ) {
                         ScrollPageReader(
                             onTrace = viewModel::traceInteraction,
-                            highlight = speechSelection,
+                            highlight = readingHighlight,
                             selectedPage = scrollPageSpec,
                             textSelection = selection,
-                            onTextSelection = if (!session.textSelectionEnabled) null else { page, offsetY, selected ->
+                            onTextSelection = if (!session.textSelectionEnabled || overlay.menuVisible) null else { page, offsetY, selected ->
                                 if (selection == null) {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     scrollSelectionTarget = ScrollSelectionTarget(page, offsetY)
                                 }
-                                selection = selected
+                                updateSelection(selected)
                             },
                             onClearSelection = ::clearSelection,
                             current = pageUi.page,
                             prev = pageUi.prevPage,
                             next = pageUi.nextPage,
+                            afterNext = pageUi.afterNextPage,
                             layout = layout,
                             theme = session.settings.theme,
                             backgroundImage = backgroundBitmap,
                             hasPrev = pageUi.hasPrev,
                             hasNext = pageUi.hasNext,
-                            gesturesEnabled = !overlay.menuVisible &&
+                            gesturesEnabled = !menuSheetOpen && !showTextSearch && !translationModal &&
                                 !overlay.readerSheetOpen &&
                                 overlay.sourceCandidates == null,
-                            clickToFlip = session.settings.scrollClickToFlip,
+                            waitingForPage = scrollTransitionLoading,
+                            clickToFlip = session.settings.scrollClickToFlip && !overlay.menuVisible,
                             tapZones = session.settings.tapZones,
                             onFlip = { viewModel.flip(it) },
                             onCenterTap = { viewModel.toggleMenu() },
-                            onImageTap = onImageTap,
-                            onImageLongPress = if (!session.settings.showImages) null else { box ->
+                            onScroll = { if (overlay.menuVisible) viewModel.dismissMenu() },
+                            onImageTap = onImageTap.takeUnless { overlay.menuVisible },
+                            onImageLongPress = if (!session.settings.showImages || overlay.menuVisible) null else { box ->
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 viewingImage = box.resourceId
                             },
                         )
-                        PageInfoBar(pageUi, session, layout)
+                        PageInfoBar(pageUi, session, layout, showRaisedHeader, menuProgress)
                         SelectionHandles(selectionHandles, Color(session.settings.theme.textColor), Modifier.matchParentSize())
                     }
                 }
@@ -636,9 +747,9 @@ fun ReaderScreen(
                             .dragSelectionHandles(selectionHandlesLatest) { edge, position ->
                                 val selected = selection ?: return@dragSelectionHandles
                                 val currentPage = pageLatest.value ?: return@dragSelectionHandles
-                                selection = currentPage.moveSelectionEnd(
+                                updateSelection(currentPage.moveSelectionEnd(
                                     selected, edge, position.x, position.y, layoutLatest.value,
-                                )
+                                ))
                             }
                             // 长按选字。放在**父节点**上而不是覆盖一层同级的 Box：
                             // 同级的覆盖层会把所有手势从翻页容器手里抢走（Compose 命中测试
@@ -666,7 +777,7 @@ fun ReaderScreen(
                                         if (sel != null && !sel.isEmpty) {
                                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                             anchor = sel
-                                            selection = sel
+                                            updateSelection(sel)
                                         }
                                     },
                                     onDragEnd = { anchor = null },
@@ -675,9 +786,9 @@ fun ReaderScreen(
                                         val a = anchor ?: return@detectDragGesturesAfterLongPress
                                         val p = pageLatest.value ?: return@detectDragGesturesAfterLongPress
                                         change.consume()
-                                        selection = p.extendSelection(
+                                        updateSelection(p.extendSelection(
                                             a, change.position.x, change.position.y, layoutLatest.value,
-                                        )
+                                        ))
                                     },
                                 )
                             }
@@ -695,7 +806,7 @@ fun ReaderScreen(
                             layout = layout,
                             theme = session.settings.theme,
                             backgroundImage = backgroundBitmap,
-                            animation = session.settings.flipAnimation,
+                            animation = session.settings.renderedFlipAnimation,
                             animationsEnabled = animationsEnabled(),
                             hapticOnFlip = session.settings.flipHaptic,
                             // 选中期间不翻页：手指还压在选区上，一动就翻页会让人抓狂
@@ -704,6 +815,7 @@ fun ReaderScreen(
                             // 把 down 留下、此后拖拽翻页全没反应。
                             gesturesEnabled = !overlay.menuVisible &&
                                 !overlay.readerSheetOpen &&
+                                !translationModal &&
                                 overlay.sourceCandidates == null &&
                                 selection == null,
                             canFlip = { dir ->
@@ -715,13 +827,16 @@ fun ReaderScreen(
                             tapZones = session.settings.tapZones,
                             selection = selection,
                             // 朗读到的那一段只画不拦：传进 selection 会被当成在选字，菜单上滑动翻页没反应
-                            highlight = speechSelection,
+                            highlight = readingHighlight,
                             onImageTap = onImageTap,
                         )
-                        PageInfoBar(pageUi, session, layout)
+                        PageInfoBar(pageUi, session, layout, showRaisedHeader, menuProgress)
                         SelectionHandles(selectionHandles, Color(session.settings.theme.textColor), Modifier.matchParentSize())
                     }
                 }
+            }
+            if (scrollTransitionLoading && layout != null && pageUi.error == null && !overlay.autoChanging) {
+                DelayedChapterSpinner(Color(session.settings.theme.textColor), Modifier.align(Alignment.Center))
             }
         }
 
@@ -804,6 +919,45 @@ fun ReaderScreen(
 
         QuickAdjustOverlay(quickAdjust)
 
+        val showSearchReturn = onSearchResultPage && !pageUi.loading && !overlay.menuVisible &&
+            !showTextSearch && !overlay.readerSheetOpen && overlay.sourceCandidates == null &&
+            !overlay.changingSource && !overlay.autoChanging && overlay.autoChangedTo == null &&
+            selection == null && !speechState.active &&
+            viewingImage == null && !addShelfPrompt
+        val lastSearchPosition = remember { mutableStateOf("") }
+        searchDestination?.let {
+            lastSearchPosition.value = "第 ${it.matchNumber} / ${it.totalMatches} 处"
+        }
+        Box(Modifier.align(Alignment.BottomCenter).padding(bottom = hintBottom)) {
+            CompositionLocalProvider(LocalBarBackdrop provides pageBackdrop) {
+                FloatingGlassBar(visible = showSearchReturn, onHeightChange = {}) { floor ->
+                    val scheme = MiuixTheme.colorScheme
+                    Text(
+                        lastSearchPosition.value,
+                        color = AppThemes.readableOn(scheme.onSurface, floor),
+                        style = MiuixTheme.textStyles.footnote1,
+                        modifier = Modifier.padding(start = Dimens.gapM, end = Dimens.gapS),
+                    )
+                    AppTextButton(
+                        "返回结果",
+                        onClick = { showTextSearch = true },
+                        contentColor = AppThemes.readableOn(scheme.primary, floor),
+                    )
+                }
+            }
+        }
+        ReaderTextSearchSheet(
+            visible = showTextSearch,
+            isNetBook = session.isNetBook,
+            viewModel = viewModel,
+            onDismiss = { showTextSearch = false },
+            onOpenMatch = {
+                showTextSearch = false
+                viewModel.dismissMenu()
+                viewModel.openTextMatch(it)
+            },
+        )
+
         if (showSpeechSheet && speechState.active) {
             ReaderSpeechSheet(
                 speech = speech,
@@ -851,18 +1005,7 @@ fun ReaderScreen(
             )
         }
 
-        selection?.let { sel ->
-            val header = layout?.let { with(density) { (it.marginTopPx + it.headerHeightPx).toDp() } } ?: 0.dp
-            val toolbarSpace = Dimens.selectionToolbarClearance
-            val closeToTop = selectionHandles.values.any { with(density) { it.anchor.y.toDp() } < header + toolbarSpace }
-            val closeToBottom = selectionHandles.values.any {
-                with(density) { (viewport.height - it.anchor.y).toDp() } < hintBottom + toolbarSpace
-            }
-            val toolbarPosition = when {
-                closeToTop && closeToBottom -> Modifier.align(Alignment.Center)
-                closeToBottom -> Modifier.align(Alignment.TopCenter).padding(top = header + Dimens.gapS)
-                else -> Modifier.align(Alignment.BottomCenter).padding(bottom = hintBottom + Dimens.gapS)
-            }
+        selection?.takeIf { translationSelection == null }?.let { sel ->
             SelectionToolbar(
                 selectedText = sel.text,
                 canPurify = sel.isSingleParagraph,
@@ -870,14 +1013,19 @@ fun ReaderScreen(
                     val active = selection ?: return@step false
                     val updated = selectionPage?.stepSelectionEnd(active, edge, forward) ?: return@step false
                     if (updated == active) return@step false
-                    selection = updated
+                    updateSelection(updated)
                     true
                 },
                 onCopy = {
                     scope.launch {
-                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("selection", sel.text)))
+                        val text = selectionPage?.readableSelectionText(sel) ?: sel.text
+                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("selection", text)))
                         clearSelection()
                     }
+                },
+                onTranslate = {
+                    viewModel.stopAutoFlip()
+                    selectionTranslation = SelectionTranslation(sel, pageUi.page, selectionPage?.readableSelectionText(sel) ?: sel.text)
                 },
                 onPurify = {
                     viewModel.purifySelection(sel.text)
@@ -893,8 +1041,51 @@ fun ReaderScreen(
                     val chapterIndex = selectionPage?.spec?.chapterIndex ?: pageUi.chapterIndex
                     replacePreview(viewModel.chapterParagraphs(chapterIndex), find, anchor = sel.elementIndex to sel.start)
                 },
-                modifier = toolbarPosition,
+                modifier = Modifier.align(
+                    remember(selectionHandles, hintBottom, density) {
+                        selectionToolbarAlignment(selectionHandles.values, hintBottom + Dimens.gapS, density)
+                    },
+                ),
                 pageBackdrop = pageBackdrop,
+            )
+        }
+
+        translationSelection?.let { text ->
+            if (layout != null && readerTranslation != null) {
+                ReaderSelectionTranslationCard(
+                    source = text,
+                    handles = selectionHandles,
+                    contentTop = scrollContentTop(layout),
+                    contentBottom = scrollContentBottom(layout),
+                    expanded = translationExpanded,
+                    session = readerTranslation,
+                    onExpand = { translationExpanded = it },
+                    onOpenSettings = { showSelectionTranslationSettings = true },
+                    onOpenModels = {
+                        clearSelection()
+                        onOpenTranslationModels()
+                    },
+                    onCopy = { result ->
+                        scope.launch {
+                            clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("translation", result)))
+                        }
+                    },
+                    onDismiss = { selectionTranslation = null },
+                    modifier = Modifier.matchParentSize(),
+                    pageBackdrop = pageBackdrop,
+                )
+            }
+        }
+        if (translationModal && readerTranslation != null) {
+            ReaderTranslationSettingsSheet(
+                session = readerTranslation,
+                layout = translationLayout.takeUnless { showSelectionTranslationSettings },
+                onLayoutChange = { translationLayout = it },
+                onOpenModels = onOpenTranslationModels,
+                onDismiss = {
+                    showTranslationSettings = false
+                    showSelectionTranslationSettings = false
+                },
             )
         }
 
@@ -918,7 +1109,7 @@ fun ReaderScreen(
         Box(
             Modifier
                 .align(Alignment.TopCenter)
-                .then(if (overlay.menuVisible) Modifier.statusBarsPadding() else Modifier)
+                .then(if (overlay.menuVisible) Modifier.windowInsetsPadding(readerMenuTopInsets()) else Modifier)
                 .padding(top = if (overlay.menuVisible) Dimens.toolbarHeight + Dimens.gapS else Dimens.touchTarget)
                 .semantics { liveRegion = LiveRegionMode.Polite },
         ) {
@@ -940,27 +1131,42 @@ fun ReaderScreen(
         // 常驻组合，可见性交给 AnimatedVisibility，保留退场动画。
         ReaderMenu(
             visible = overlay.menuVisible,
+            chapterHandoff = menuProgress.takeIf { layout?.raisedHeader != null },
             session = session,
             overlay = overlay,
             pageUi = pageUi,
             toc = viewModel.toc,
+            tocRule = viewModel.tocRule,
+            onApplyTocRule = viewModel::applyTocRule,
             onExit = requestExit,
             onGotoChapter = viewModel::jumpFromReaderMenu,
+            onGotoTocEntry = viewModel::jumpFromToc,
+            onShowTextSearch = {
+                viewModel.stopAutoFlip()
+                showTextSearch = true
+            },
             onSeekPercent = { viewModel.seekToPercent(it) },
             onUpdateSettings = { viewModel.updateSettings(it) },
             onPreviewSettings = { viewModel.previewSettings(it) },
             onCommitSettings = { viewModel.commitSettings() },
             onSelectPaper = viewModel::selectPaper,
-            onCommitCustomPaper = viewModel::commitCustomPaper,
             onImportBackground = viewModel::importBackground,
             onClearBackground = viewModel::clearBackground,
             backgroundImportError = backgroundImportError,
             onDismissBackgroundImportError = viewModel::dismissBackgroundImportError,
+            onPaperColorChange = viewModel::updatePaperColor,
             onSetTextSelection = { viewModel.setTextSelectionEnabled(it) },
+            onSetSimplifiedChinese = viewModel::setBookSimplifiedChinese,
             typography = rememberTypographyActions(viewModel),
             onSearchSources = { viewModel.searchOtherSources() },
             onRefreshChapter = { viewModel.refreshCurrentChapter() },
             onToggleAutoFlip = viewModel::toggleAutoFlip,
+            onTranslateBook = {
+                viewModel.stopAutoFlip()
+                if (speechState.active) viewModel.endSpeech()
+                viewModel.dismissMenu()
+                showTranslationSettings = true
+            },
             onReadAloud = {
                 if (speechState.active) viewModel.dismissMenu() else viewModel.startSpeech(readerContext)
                 showSpeechSheet = speech.state.value.active
@@ -971,13 +1177,9 @@ fun ReaderScreen(
                 UsageLog.event("reader.input.menu_swipe", "direction" to dir.name)
                 // 先关菜单再翻：菜单开着时 gesturesEnabled=false，会把正在播的 settle 掐掉。
                 viewModel.dismissMenu()
-                if (session.settings.flipAnimation == FlipAnimation.SCROLL) {
-                    viewModel.flip(dir)
-                } else {
-                    flipController.requestFlip(dir)
-                }
+                requestReaderFlip.value(dir)
             },
-            onReaderSheetOpen = { viewModel.setReaderSheetOpen(it) },
+            onReaderSheetOpen = { menuSheetOpen = it },
             pageBackdrop = pageBackdrop,
         )
 
@@ -1016,60 +1218,54 @@ fun ReaderScreen(
 /** 挖孔的四边留白，单位 px。只是个不带 Android 类型的小载体，方便比较相等。 */
 internal data class IntInsets(val left: Int, val top: Int, val right: Int, val bottom: Int)
 
-/**
- * 同步读窗口当前的挖孔 inset。
- *
- * Compose 的 `WindowInsets.displayCutout` 是**响应式**的，代价是新子树的首帧读不到值。
- * 而 window 上挂着的 rootWindowInsets 是**已经在那儿**的 —— Activity 早就布局过了。
- * 首帧要一个正确的值，只能问它。
- *
- * view 还没 attach 时拿不到（返回 null），退回全 0：那就是从前的行为（首帧按全屏排、
- * 第二帧纠正），不会更糟。
- */
-private fun rootDisplayCutout(view: android.view.View): IntInsets {
-    val insets = ViewCompat.getRootWindowInsets(view)
-        ?.getInsets(WindowInsetsCompat.Type.displayCutout())
-        ?: return IntInsets(0, 0, 0, 0)
-    return IntInsets(insets.left, insets.top, insets.right, insets.bottom)
-}
+internal data class ReaderStatusArea(
+    val heightPx: Int,
+    val cutoutBounds: List<IntRect> = emptyList(),
+    val waterfallTopPx: Int = 0,
+)
 
 internal fun buildLayoutSpec(
     viewport: IntSize,
     settings: ReaderSettings,
-    density: androidx.compose.ui.unit.Density,
+    density: Density,
     cutout: IntInsets,
     infoLineHeight: TextUnit,
     speechInsetPx: Float,
+    statusArea: ReaderStatusArea = ReaderStatusArea(0),
+    layoutDirection: LayoutDirection = LayoutDirection.Ltr,
 ): LayoutSpec = with(density) {
     val fontSizePx = settings.fontSizeSp.sp.toPx()
-    // 页眉页脚小字一行的高度（随系统字号缩放）。不是 sp（主题里被改成 em/未指定）就只按下面的 dp 兜底
-    val infoLinePx = if (infoLineHeight.isSp) infoLineHeight.toPx() else 0f
+    val infoLinePx = if (infoLineHeight.isSp) infoLineHeight.toPx() else 18.dp.toPx()
+    val leftMargin = settings.marginHorizontalDp.dp.toPx() + cutout.left
+    val rightMargin = settings.marginHorizontalDp.dp.toPx() + cutout.right
+    val raisedHeader = if (settings.usesRaisedHeader) {
+        raisedReaderHeader(
+            viewport.width, leftMargin, rightMargin, cutout.top, statusArea, layoutDirection,
+            infoLinePx,
+        )
+    } else null
+    val preferredTop = (settings.effectiveHeaderTopSpacingDp.dp.toPx() + cutout.top).coerceAtLeast(0f)
+    val marginTop = when {
+        raisedHeader != null -> maxOf(preferredTop, cutout.top.toFloat(), raisedHeader.topPx + infoLinePx + Dimens.gapS.toPx())
+        settings.showStatusBar || settings.showHeader -> maxOf(preferredTop, cutout.top.toFloat(), statusArea.heightPx.toFloat())
+        else -> preferredTop
+    }
     // 挖孔折进边距：视口铺满全屏，靠加大这一侧的留白把页眉/正文推开摄像头，而不是把整页缩进去。
     LayoutSpec(
         viewportWidthPx = viewport.width,
         viewportHeightPx = viewport.height,
-        marginLeftPx = settings.marginHorizontalDp.dp.toPx() + cutout.left,
-        marginRightPx = settings.marginHorizontalDp.dp.toPx() + cutout.right,
-        // 上边距 = 头部留白：它就是正文顶端的位置（页眉小标题落在这条带里）。缩小它，
-        // 正文顶跟着上移、多出显示空间。下边距用 marginVerticalDp。
-        marginTopPx = settings.headerTopSpacingDp.dp.toPx() + cutout.top,
-        marginBottomPx = settings.marginVerticalDp.dp.toPx() + cutout.bottom + speechInsetPx,
-        // 正文首行落在 marginTop + headerHeight，而页眉章节名画在 marginTop —— 两者的间距就是
-        // headerHeight 减去页眉字高。18dp 里塞进 11sp 的章节名后只剩 ~4dp，比段间距还窄，
-        // 页眉像贴在正文上。抬到 26dp，让页眉与正文拉开一个不小于段间距的舒服距离。
-        //
-        // 页眉页脚的字走排版令牌（footnote1，见 pageInfoTextStyle），会跟着系统字号放大：放大到行高
-        // 超出这两条带时，带子跟着撑开，字才不会压进正文。默认字号下行高 18sp，两条带仍是 26/18dp，排版不变。
-        //
-        // 页眉 / 页脚关掉了，那条带就给 0：正文顶到头部留白 / 下边距为止，多排出一行左右（同阅读）。
-        // 边距不跟着收 —— 头部留白里折着挖孔，收了正文就钻到摄像头底下
-        headerHeightPx = if (settings.showHeader) maxOf(26.dp.toPx(), infoLinePx + Dimens.gapS.toPx()) else 0f,
+        marginLeftPx = leftMargin,
+        marginRightPx = rightMargin,
+        marginTopPx = marginTop,
+        marginBottomPx = settings.marginVerticalDp.coerceAtLeast(0f).dp.toPx() + cutout.bottom + speechInsetPx,
+        // 页眉上移后已经由 marginTop 让开，正文无需再留一条页眉带。
+        headerHeightPx = if (settings.showHeader && raisedHeader == null) maxOf(26.dp.toPx(), infoLinePx + Dimens.gapS.toPx()) else 0f,
         footerHeightPx = if (settings.showFooter) maxOf(18.dp.toPx(), infoLinePx) else 0f,
         fontSizePx = fontSizePx,
         lineHeightPx = fontSizePx * settings.lineSpacingMult,
         paragraphSpacingPx = fontSizePx * settings.paragraphSpacingEm,
         titleFontScale = settings.titleScale,
-        titleTopSpacingPx = settings.titleTopSpacingDp.dp.toPx(),
+        titleTopSpacingPx = settings.effectiveTitleTopSpacingDp.dp.toPx(),
         firstLineIndentEm = settings.firstLineIndentEm,
         fontId = settings.fontId,
         justify = settings.justify,
@@ -1077,7 +1273,51 @@ internal fun buildLayoutSpec(
         bodyFontWeight = settings.bodyFontWeight,
         showImages = settings.showImages,
         density = density.density,
+        raisedHeader = raisedHeader,
     )
+}
+
+@Composable
+private fun DelayedChapterSpinner(color: Color, modifier: Modifier) {
+    var visible by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(Motion.READER_SPLASH_DELAY_MS)
+        visible = true
+    }
+    if (visible) AppLoadingIndicator(modifier = modifier, color = color)
+}
+
+private fun Density.raisedReaderHeader(
+    viewportWidthPx: Int,
+    leftMarginPx: Float,
+    rightMarginPx: Float,
+    cutoutTopPx: Int,
+    statusArea: ReaderStatusArea,
+    layoutDirection: LayoutDirection,
+    lineHeightPx: Float,
+): RaisedReaderHeader? {
+    if (statusArea.heightPx <= 0) return null
+    val availableHeight = maxOf(statusArea.heightPx, cutoutTopPx) - statusArea.waterfallTopPx
+    if (availableHeight < lineHeightPx) return null
+    // 已知顶部有挖孔却拿不到它的横向位置时，退回安全区下方。
+    if (cutoutTopPx > statusArea.waterfallTopPx && statusArea.cutoutBounds.none { it.top < cutoutTopPx && it.bottom > 0 }) {
+        return null
+    }
+    val top = statusArea.waterfallTopPx + (availableHeight - lineHeightPx) / 2f
+    val right = viewportWidthPx - rightMarginPx
+    val clearancePx = Dimens.gapS.toPx()
+    val obstacles = statusArea.cutoutBounds.filter {
+        it.top < top + lineHeightPx && it.bottom > top &&
+            it.left - clearancePx < right && it.right + clearancePx > leftMarginPx
+    }
+    val leftEdge = if (layoutDirection == LayoutDirection.Rtl) {
+        obstacles.maxOfOrNull { it.right + clearancePx } ?: leftMarginPx
+    } else leftMarginPx
+    val rightEdge = if (layoutDirection == LayoutDirection.Ltr) {
+        obstacles.minOfOrNull { it.left - clearancePx } ?: right
+    } else right
+    if (rightEdge - leftEdge < maxOf((Dimens.touchTarget * 2).toPx(), lineHeightPx * 4)) return null
+    return RaisedReaderHeader(top, leftEdge, viewportWidthPx - rightEdge)
 }
 
 @Composable
@@ -1091,39 +1331,45 @@ private fun BrightnessEffect(windowBrightness: ReaderWindowBrightness?, brightne
     SideEffect { windowBrightness.update(reader, brightness) }
 }
 
-/**
- * 沉浸：读的时候藏起系统栏，呼出菜单时放出来。
- *
- * 放出来的系统栏压在阅读菜单的顶栏 / 底栏上，图标明暗得跟**纸**走（[lightPaper]），不能沿用 MainActivity 按 App 主题设的那一套：
- * App 是深色、纸是象牙时，状态栏的时间和信号是白字压在浅色顶栏上，几乎看不见（反过来也一样）。
- * 退出阅读页时还给 App 主题（[lightApp]）—— MainActivity 那边是 SideEffect，根组合不重组就不会再设一遍。
- */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ImmersiveEffect(activity: Activity?, immersive: Boolean, lightPaper: Boolean, lightApp: Boolean) {
-    DisposableEffect(activity, immersive, lightPaper, lightApp) {
-        val window = activity?.window
-        if (window != null) {
-            val controller = WindowInsetsControllerCompat(window, window.decorView)
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.isAppearanceLightStatusBars = lightPaper
-            controller.isAppearanceLightNavigationBars = lightPaper
-            if (immersive) {
-                controller.hide(WindowInsetsCompat.Type.systemBars())
-            } else {
-                controller.show(WindowInsetsCompat.Type.systemBars())
-            }
-        }
+internal fun readerMenuTopInsets(): WindowInsets =
+    WindowInsets.statusBarsIgnoringVisibility.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top)
+
+@Composable
+private fun ReaderSystemBarsEffect(
+    activity: Activity?,
+    showNavigationBar: Boolean,
+    showStatusBar: Boolean,
+    lightPaper: Boolean,
+    lightApp: Boolean,
+) {
+    val window = activity?.window ?: return
+    val controller = remember(window) { WindowInsetsControllerCompat(window, window.decorView) }
+    val latestLightApp by rememberUpdatedState(lightApp)
+    val systemBars = WindowInsetsCompat.Type.systemBars()
+    val statusBar = WindowInsetsCompat.Type.statusBars()
+    val navigationBar = WindowInsetsCompat.Type.navigationBars()
+    // 开合面板只切换可见性。退出阅读时才归还系统栏和 App 主题的图标颜色。
+    DisposableEffect(controller) {
+        val previousBehavior = controller.systemBarsBehavior
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         onDispose {
-            // 退出阅读页恢复系统栏，图标明暗还给 App 主题（换纸 / 开合菜单时这里也会先跑一遍，紧接着被新的一轮设回来）
-            activity?.window?.let {
-                WindowInsetsControllerCompat(it, it.decorView).apply {
-                    show(WindowInsetsCompat.Type.systemBars())
-                    isAppearanceLightStatusBars = lightApp
-                    isAppearanceLightNavigationBars = lightApp
-                }
-            }
+            controller.systemBarsBehavior = previousBehavior
+            controller.isAppearanceLightStatusBars = latestLightApp
+            controller.isAppearanceLightNavigationBars = latestLightApp
+            controller.show(systemBars)
         }
+    }
+    SideEffect {
+        if (controller.isAppearanceLightStatusBars != lightPaper) controller.isAppearanceLightStatusBars = lightPaper
+        if (controller.isAppearanceLightNavigationBars != lightPaper) controller.isAppearanceLightNavigationBars = lightPaper
+    }
+    LaunchedEffect(controller, showStatusBar) {
+        if (showStatusBar) controller.show(statusBar) else controller.hide(statusBar)
+    }
+    LaunchedEffect(controller, showNavigationBar) {
+        if (showNavigationBar) controller.show(navigationBar) else controller.hide(navigationBar)
     }
 }
 

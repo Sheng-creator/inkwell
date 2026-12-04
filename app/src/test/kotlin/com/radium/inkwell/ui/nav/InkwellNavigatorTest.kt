@@ -1,5 +1,6 @@
 package com.radium.inkwell.ui.nav
 
+import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.NavKey
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -16,6 +17,34 @@ import org.junit.Test
 class InkwellNavigatorTest {
 
     private fun stack(vararg keys: NavKey) = mutableListOf(*keys)
+
+    @Test fun `incoming source waits for the editor to finish without popping its entry`() {
+        for (editor in listOf(SourceDetailRoute("draft"), SourceWizardRoute, BookPreviewRoute("saved"))) {
+            for (dualPane in listOf(false, true)) {
+                val pages = NavBackStack<NavKey>(BookshelfRoute, SettingsRoute, SourceManageRoute, editor)
+                val nav = InkwellNavigator(pages).apply { this.dualPane = dualPane }
+                val original = pages.toList()
+                repeat(2) {
+                    assertFalse(nav.openSharedSourceWhenReady())
+                    assertEquals(original, pages.toList())
+                }
+                nav.back() // 编辑页自己完成保存或放弃确认。
+                assertTrue(nav.openSharedSourceWhenReady())
+                assertEquals(original.dropLast(1), pages.toList())
+            }
+        }
+    }
+
+    @Test fun `incoming source opens once on a fresh shelf in either layout`() {
+        for (dualPane in listOf(false, true)) {
+            val pages = NavBackStack<NavKey>(BookshelfRoute)
+            val nav = InkwellNavigator(pages).apply { this.dualPane = dualPane }
+            repeat(2) { assertTrue(nav.openSharedSourceWhenReady()) }
+            val expected = if (dualPane) listOf(BookshelfRoute, SettingsRoute, SourceManageRoute)
+                else listOf(BookshelfRoute, SourceManageRoute)
+            assertEquals(expected, pages.toList())
+        }
+    }
 
     // ---------- 下钻：中间层必须留在栈里 ----------
 
@@ -205,6 +234,17 @@ class InkwellNavigatorTest {
         assertEquals(listOf(BookshelfRoute, BookDetailRoute("a")), s)
     }
 
+    @Test
+    fun `宽屏阅读器的翻译模型返回到原书`() {
+        val reader = ReaderRoute("book")
+        val s = stack(BookshelfRoute, reader)
+        s.navigateTo(ReaderTranslationModelsRoute)
+        s.ensureSettingsList()
+        assertEquals(listOf(BookshelfRoute, reader, ReaderTranslationModelsRoute), s)
+        s.removeLast()
+        assertEquals(reader, s.last())
+    }
+
     // ---------- 书架 detail ----------
 
     @Test
@@ -249,8 +289,16 @@ class InkwellNavigatorTest {
 
     @Test
     fun `完全相同的目的地直接忽略`() {
-        val s = stack(BookshelfRoute, ExploreRoute)
-        s.navigateTo(ExploreRoute)
-        assertEquals(listOf(BookshelfRoute, ExploreRoute), s)
+        val s = stack(BookshelfRoute, SearchRoute())
+        s.navigateTo(SearchRoute())
+        assertEquals(listOf(BookshelfRoute, SearchRoute()), s)
+    }
+
+    @Test
+    fun `恢复旧发现页时保留上方的书籍预览`() {
+        val preview = BookPreviewRoute("preview")
+        val s = stack(BookshelfRoute, ExploreRoute, preview)
+        s.migrateExploreRoute()
+        assertEquals(listOf(BookshelfRoute, SearchRoute(initiallyExplore = true), preview), s)
     }
 }

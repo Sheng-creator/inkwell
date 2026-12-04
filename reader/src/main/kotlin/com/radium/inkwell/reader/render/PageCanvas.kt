@@ -10,14 +10,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -28,7 +25,6 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.radium.inkwell.reader.api.ReaderTheme
 import com.radium.inkwell.reader.measure.MeasuredParagraph
@@ -39,7 +35,7 @@ import com.radium.inkwell.reader.paginate.PageSpec
 
 /**
  * 水合后的可渲染页：PageSpec + 各元素的测量句柄/图片。
- * [images] 按 elementIndex 放已经解好的图；还没解好的那张画一块淡底占着（框的大小分页时已经定了，图来了不挪字）
+ * [images] 和 [failedImages] 都用 [PageItem.ImageBox.bitmapKey]。分页先保留尺寸，解码后文字位置不变。
  */
 class RenderablePage(
     val spec: PageSpec,
@@ -68,13 +64,22 @@ fun DrawScope.drawPage(
     drawRect(bg)
     if (backgroundImage != null) drawCoverImage(backgroundImage)
     if (page == null) return
+    drawPageContent(page, layout, theme, selection)
+}
+
+internal fun DrawScope.drawPageContent(
+    page: RenderablePage,
+    layout: LayoutSpec,
+    theme: ReaderTheme,
+    selection: TextSelection? = null,
+) {
     val contentTop = layout.marginTopPx + layout.headerHeightPx
     drawPageItems(page, layout, theme, originY = contentTop + page.loneImageShift(layout), selection = selection)
 }
 
 /**
  * 背景图：铺满整个绘制面，居中裁切（cover）。纸色先垫底 —— 图有透明区时不露白。
- * 实时绘制与翻页位图共用这一份，卷页前后的背景才不会跳。
+ * 各翻页模式都经 [drawPage] 走这一份，翻页前后的背景才不会跳。
  */
 internal fun DrawScope.drawCoverImage(bitmap: ImageBitmap) {
     val scale = maxOf(size.width / bitmap.width, size.height / bitmap.height)
@@ -106,12 +111,13 @@ fun DrawScope.drawPageItems(
     page.spec.items.forEach { item ->
         when (item) {
             is PageItem.TextSlice -> {
-                val handle = page.measured[item.elementIndex]?.renderHandle as? TextLayoutResult
+                val measured = page.measured[item.elementIndex] ?: return@forEach
+                val handle = measured.renderHandle as? TextLayoutResult
                     ?: return@forEach
                 // 高亮先画，文字后画 —— 否则半透明的色块会盖在字上
                 if (selection != null && selection.covers(item.elementIndex)) {
                     drawSelection(
-                        handle, item, selection,
+                        handle, measured, item, selection,
                         left = contentLeft, top = originY,
                         color = text.copy(alpha = 0.25f),
                     )
@@ -124,14 +130,14 @@ fun DrawScope.drawPageItems(
             }
             is PageItem.ImageBox -> {
                 val dst = Rect(Offset(contentLeft + item.left, originY + item.top), Size(item.width, item.height))
-                val radius = IMAGE_CORNER_DP.dp.toPx()
+                val radius = if (item.bitmapKey == item.elementIndex) IMAGE_CORNER_DP.dp.toPx() else 0f
                 when {
-                    item.failed || item.elementIndex in page.failedImages -> drawFailedImageRow(
+                    item.failed || item.bitmapKey in page.failedImages -> drawFailedImageRow(
                         dst, radius, theme,
-                        page.measured[item.elementIndex]?.renderHandle as? TextLayoutResult,
+                        if (item.bitmapKey >= 0) page.measured[item.elementIndex]?.renderHandle as? TextLayoutResult else null,
                     )
                     else -> {
-                        val bmp = page.images[item.elementIndex]
+                        val bmp = page.images[item.bitmapKey]
                         val clip = Path().apply { addRoundRect(RoundRect(dst, CornerRadius(radius))) }
                         clipPath(clip) {
                             if (bmp != null) {
@@ -160,7 +166,7 @@ private fun DrawScope.drawFailedImageRow(dst: Rect, radius: Float, theme: Reader
         Color(theme.textColor).copy(alpha = PLACEHOLDER_ALPHA),
         topLeft = dst.topLeft, size = dst.size, cornerRadius = CornerRadius(radius),
     )
-    val icon = FAILED_ICON_DP.dp.toPx()
+    val icon = minOf(FAILED_ICON_DP.dp.toPx(), dst.width, dst.height)
     val gap = FAILED_ICON_GAP_DP.dp.toPx()
     val textW = label?.let { l -> (0 until l.lineCount).maxOf { l.getLineRight(it) - l.getLineLeft(it) } } ?: 0f
     val textH = label?.size?.height?.toFloat() ?: 0f
@@ -222,68 +228,37 @@ fun PageCanvas(
 }
 
 /**
- * 把一页渲染为位图（仿真卷页需要对整页做几何变形）。
- *
- * 画在一张可变 ARGB 底图上，再拷成 **不可变 ARGB_8888**：纸色页不透明，阴影在
- * CurlRenderer 里另画。从前拷 RGB_565 省一半内存，米色纸少了蓝通道精度，
- * 翻页瞬间整页发褐发紫，松手回到 [PageCanvas] 又正常。
- *
- * 不可变：HWUI 对可变位图每帧重新上传 GPU 纹理，是仿真翻页掉帧的主因。
- * 拷完立刻 recycle 底图，避免峰值双份全屏 ARGB。
- */
-fun renderPageBitmap(
-    page: RenderablePage?,
-    layout: LayoutSpec,
-    theme: ReaderTheme,
-    density: Density,
-    backgroundImage: ImageBitmap? = null,
-): ImageBitmap {
-    val width = layout.viewportWidthPx.coerceAtLeast(1)
-    val height = layout.viewportHeightPx.coerceAtLeast(1)
-    val srgb = android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)
-    val software = android.graphics.Bitmap.createBitmap(
-        width, height, android.graphics.Bitmap.Config.ARGB_8888, /* hasAlpha = */ false, srgb,
-    )
-    CanvasDrawScope().draw(
-        density,
-        LayoutDirection.Ltr,
-        Canvas(software.asImageBitmap()),
-        Size(width.toFloat(), height.toFloat()),
-    ) {
-        drawPage(page, layout, theme, backgroundImage = backgroundImage)
-    }
-    val immutable = software.copy(android.graphics.Bitmap.Config.ARGB_8888, /* isMutable = */ false)
-    if (immutable != null) {
-        software.recycle()
-        return immutable.asImageBitmap()
-    }
-    return software.asImageBitmap()
-}
-
-/**
  * 选区高亮。用与 drawTextSlice 完全相同的 translate + clipRect ——
  * 差一点点，色块就会飘到字的上方或糊到相邻页去。
  * 跨段选区：起点那段从起点亮到段尾、终点那段从段首亮到终点，中间的段整段亮（clip 只留本页的行）。
  */
 private fun DrawScope.drawSelection(
     layoutResult: TextLayoutResult,
+    measured: MeasuredParagraph,
     slice: PageItem.TextSlice,
     selection: TextSelection,
     left: Float,
     top: Float,
     color: Color,
 ) {
-    val len = layoutResult.layoutInput.text.length
-    val start = (if (slice.elementIndex == selection.elementIndex) selection.start else 0).coerceIn(0, len)
-    val end = (if (slice.elementIndex == selection.endElementIndex) selection.end else len).coerceIn(start, len)
+    val visibleStart = layoutResult.getLineStart(slice.startLine)
+    val visibleEnd = layoutResult.getLineEnd(slice.endLine)
+    val start = if (slice.elementIndex == selection.elementIndex) {
+        maxOf(measured.layoutOffset(selection.start, afterImages = true), visibleStart)
+    } else visibleStart
+    val end = if (slice.elementIndex == selection.endElementIndex) {
+        minOf(measured.layoutOffset(selection.end, afterImages = false), visibleEnd)
+    } else visibleEnd
     if (end <= start) return
+    val highlight = Path()
+    layoutResult.forEachSelectionBox(start, end) { highlight.addRect(it) }
     val sliceTopInParagraph = layoutResult.getLineTop(slice.startLine)
     translate(left = left, top = top + slice.yTopInPage - sliceTopInParagraph) {
         clipRect(
             top = sliceTopInParagraph,
             bottom = layoutResult.getLineBottom(slice.endLine),
         ) {
-            drawPath(layoutResult.getPathForRange(start, end), color)
+            drawPath(highlight, color)
         }
     }
 }
@@ -340,7 +315,7 @@ internal fun DrawScope.drawFittedImage(bitmap: ImageBitmap, dst: Rect) {
 fun RenderablePage.accessibleText(): String = buildString {
     for (item in spec.items) {
         val piece = when (item) {
-            is PageItem.ImageBox -> if (item.failed || item.elementIndex in failedImages) IMAGE_FAILED_LABEL else "插图"
+            is PageItem.ImageBox -> if (item.failed || item.bitmapKey in failedImages) IMAGE_FAILED_LABEL else "插图"
             is PageItem.TextSlice -> {
                 val layout = measured[item.elementIndex]?.renderHandle as? TextLayoutResult ?: continue
                 val text = layout.layoutInput.text.text

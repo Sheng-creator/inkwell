@@ -36,7 +36,7 @@ import com.radium.inkwell.data.db.entity.SourceReadHealthEntity
         RssArticleEntity::class,
         SourceReadHealthEntity::class,
     ],
-    version = 23,
+    version = 27,
     exportSchema = true,
 )
 abstract class InkwellDb : RoomDatabase() {
@@ -51,6 +51,31 @@ abstract class InkwellDb : RoomDatabase() {
     abstract fun sourceReadHealthDao(): SourceReadHealthDao
 
     companion object {
+        val MIGRATION_26_27 = object : Migration(26, 27) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE replace_rule ADD COLUMN matchSimplified INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_25_26 = object : Migration(25, 26) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE book ADD COLUMN customCoverPath TEXT")
+            }
+        }
+
+        val MIGRATION_24_25 = object : Migration(24, 25) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE book ADD COLUMN nativeChapterUrl TEXT")
+                connection.execSQL("ALTER TABLE book ADD COLUMN nativeTextHash TEXT")
+            }
+        }
+
+        val MIGRATION_23_24 = object : Migration(23, 24) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE book ADD COLUMN localFileHash TEXT")
+            }
+        }
+
         val MIGRATION_22_23 = object : Migration(22, 23) {
             override suspend fun migrate(connection: SQLiteConnection) {
                 connection.execSQL("ALTER TABLE book_source ADD COLUMN searchAt INTEGER NOT NULL DEFAULT 0")
@@ -387,6 +412,10 @@ abstract class InkwellDb : RoomDatabase() {
             MIGRATION_20_21,
             MIGRATION_21_22,
             MIGRATION_22_23,
+            MIGRATION_23_24,
+            MIGRATION_24_25,
+            MIGRATION_25_26,
+            MIGRATION_26_27,
         )
     }
 }

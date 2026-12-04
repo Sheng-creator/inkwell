@@ -64,7 +64,11 @@ data class BackupReadingStat(
 data class BackupSettings(
     val updatedAt: Long = 0,
     val values: Map<String, String> = emptyMap(),
+    val bookLayouts: Map<String, BackupBookLayout> = emptyMap(),
 )
+
+@Serializable
+data class BackupBookLayout(val updatedAt: Long, val value: String)
 
 @Serializable
 data class BackupRssSource(
@@ -120,6 +124,8 @@ data class BackupReplaceRule(
     val updatedAt: Long = 0,
     /** 软删除墓碑，语义见 [BackupBook.deleted] */
     val deleted: Boolean = false,
+    /** 简体匹配规则的查询。旧客户端读到的 [pattern] 为空，规则会被跳过。 */
+    val simplifiedPattern: String? = null,
 )
 
 @Serializable
@@ -139,6 +145,7 @@ data class BackupBook(
      * 老备份没有这个键 → 默认 null，读起来就是「这条没带封面」，不影响。
      */
     val coverUrl: String? = null,
+    val localFileHash: String? = null,
     val sourceId: String? = null,
     val bookUrl: String? = null,
     val tocUrl: String? = null,
@@ -270,13 +277,13 @@ object BackupMerger {
         val localRules = local.replaceRules.associateBy { it.id }
         val remoteRules = remote.replaceRules.associateBy { it.id }
         val mergedRules = (localRules.keys + remoteRules.keys).map { id ->
-            val l = localRules[id]
-            val r = remoteRules[id]
-            when {
-                l == null -> r!!
-                r == null -> l
-                else -> if (r.updatedAt > l.updatedAt) r else l
-            }
+            val l = localRules[id] ?: return@map remoteRules.getValue(id)
+            val r = remoteRules[id] ?: return@map l
+            val (winner, other) = if (r.updatedAt > l.updatedAt) r to l else l to r
+            // 任一端都可能只保存了旧版占位记录。启停、删除等字段仍以胜出记录为准。
+            if (winner.pattern.isEmpty() && winner.simplifiedPattern == null && other.simplifiedPattern != null) {
+                winner.copy(simplifiedPattern = other.simplifiedPattern)
+            } else winner
         }
         val changedRules = mergedRules.filter { it != localRules[it.id] }
 
@@ -297,7 +304,7 @@ object BackupMerger {
         val mergedStats = mergeReadingStats(local.readingStats, remote.readingStats)
         val changedStats = mergedStats.filter { it != localStats[it.key] }
 
-        val readerWinner = newer(local.readerSettings, remote.readerSettings)
+        val readerWinner = mergeReaderSettings(local.readerSettings, remote.readerSettings)
         val appWinner = newer(local.appSettings, remote.appSettings)
 
         return MergeResult(
@@ -310,8 +317,7 @@ object BackupMerger {
             changedReplaceRules = changedRules,
             changedRssSources = changedRss,
             // 只有远端确实更新时才回写本地；否则别拿一份等价的设置去覆盖用户当前的
-            readerSettings = remote.readerSettings
-                ?.takeIf { it === readerWinner && it != local.readerSettings },
+            readerSettings = readerWinner?.takeIf { it != local.readerSettings },
             appSettings = remote.appSettings
                 ?.takeIf { it === appWinner && it != local.appSettings },
             mergedReaderSettings = readerWinner,
@@ -342,6 +348,17 @@ object BackupMerger {
         else -> local
     }
 
+    private fun mergeReaderSettings(local: BackupSettings?, remote: BackupSettings?): BackupSettings? {
+        if (local == null || remote == null) return local ?: remote
+        val shared = checkNotNull(newer(local, remote))
+        val bookLayouts = local.bookLayouts.toMutableMap()
+        remote.bookLayouts.forEach { (bookId, incoming) ->
+            val existing = bookLayouts[bookId]
+            if (existing == null || incoming.updatedAt > existing.updatedAt) bookLayouts[bookId] = incoming
+        }
+        return shared.copy(bookLayouts = bookLayouts)
+    }
+
     /**
      * 一本书两边都有时怎么合。元数据（书名/分组/隐藏/删除）按 updatedAt，进度按 readAt。
      *
@@ -362,6 +379,7 @@ object BackupMerger {
         // 「这台机器还没拿到」。按 LWW 裁的话，接收端只要读过一次书（updatedAt 一更新），
         // 本地那条空封面就会一直赢下去，封面永远补不回来。
         val coverUrl = meta.coverUrl ?: l.coverUrl ?: r.coverUrl
+        val localFileHash = meta.localFileHash ?: l.localFileHash ?: r.localFileHash
         if (sameSource(l, r)) {
             val progress = if (r.readAt > l.readAt) r else l
             return meta.copy(
@@ -369,6 +387,7 @@ object BackupMerger {
                 readCharOffset = progress.readCharOffset,
                 readAt = progress.readAt,
                 coverUrl = coverUrl,
+                localFileHash = localFileHash,
             )
         }
         val position = when {
@@ -387,6 +406,7 @@ object BackupMerger {
             readCharOffset = position.readCharOffset,
             readAt = position.readAt,
             coverUrl = coverUrl,
+            localFileHash = localFileHash,
         )
     }
 

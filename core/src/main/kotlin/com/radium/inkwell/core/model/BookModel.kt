@@ -18,6 +18,7 @@ class ImageBlob(
 )
 
 /** 逻辑目录条目；chapterIndex 指向物理章节列表下标 */
+@kotlinx.serialization.Serializable
 data class TocEntry(
     val title: String,
     val chapterIndex: Int,
@@ -32,7 +33,7 @@ data class ChapterRef(
 )
 
 sealed interface ContentElement {
-    data class Paragraph(val text: String) : ContentElement
+    data class Paragraph(val text: String, val inlineImages: List<InlineImage> = emptyList()) : ContentElement
     data class Heading(val level: Int, val text: String) : ContentElement
     /** resourceId 对本地书是解析器内部标识，对网络书是图片绝对 URL */
     data class Image(val resourceId: String, val alt: String? = null) : ContentElement
@@ -50,6 +51,14 @@ sealed interface ContentElement {
     /** 引用。原文分了几段的，段与段之间是换行 */
     data class Quote(val text: String) : ContentElement
 }
+
+/** EPUB 行内图在正文字符流中的插入点，不占阅读进度偏移。 */
+data class InlineImage(
+    val offset: Int,
+    val image: ContentElement.Image,
+    val spaceBefore: Boolean = false,
+    val spaceAfter: Boolean = false,
+)
 
 /**
  * 这一块在章内字符流里占几个偏移（阅读进度按它记）。图占 0 个：书有好几个版本不收图，
@@ -92,6 +101,8 @@ private val LINE_BREAKS = Regex("\\s*\\n\\s*")
 
 data class ChapterContent(
     val elements: List<ContentElement>,
+    /** EPUB 原书锚点对应的正文元素下标。 */
+    val anchors: Map<String, Int> = emptyMap(),
 )
 
 /** 已打开的书；章节内容惰性加载 */
