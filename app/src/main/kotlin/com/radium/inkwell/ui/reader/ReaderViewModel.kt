@@ -18,6 +18,7 @@ import com.radium.inkwell.data.db.entity.BookmarkEntity
 import com.radium.inkwell.data.db.entity.BookSourceHitEntity
 import com.radium.inkwell.data.db.entity.BookType
 import com.radium.inkwell.data.db.entity.ChapterEntity
+import com.radium.inkwell.data.db.entity.NoteEntity
 import com.radium.inkwell.data.prefs.AppPrefs
 import com.radium.inkwell.data.prefs.BookTocRule
 import com.radium.inkwell.data.prefs.ReaderPrefs
@@ -31,6 +32,7 @@ import com.radium.inkwell.data.repo.ReadingStatsRepository
 import com.radium.inkwell.data.repo.UserFont
 import com.radium.inkwell.data.repo.BookRepository
 import com.radium.inkwell.data.repo.BookmarkRepository
+import com.radium.inkwell.data.repo.NoteRepository
 import com.radium.inkwell.data.repo.BookSourceRepository
 import com.radium.inkwell.data.repo.ChapterContentCache
 import com.radium.inkwell.data.repo.TEXT_ONLY_UPGRADE_INTERVAL_MS
@@ -56,6 +58,7 @@ import com.radium.inkwell.reader.paginate.PageItem
 import com.radium.inkwell.reader.paginate.PageSpec
 import com.radium.inkwell.reader.paginate.Paginator
 import com.radium.inkwell.reader.render.RenderablePage
+import com.radium.inkwell.reader.render.TextSelection
 import androidx.compose.ui.graphics.ImageBitmap
 import com.radium.inkwell.core.model.ContentElement
 import com.radium.inkwell.ui.components.MessageBus
@@ -348,6 +351,7 @@ class ReaderViewModel(
     private val webDavRepo: com.radium.inkwell.data.repo.WebDavRepository,
     private val chineseConverter: IcuChineseConverter,
     private val bookmarkRepo: BookmarkRepository,
+    private val noteRepo: NoteRepository,
 ) : ViewModel() {
 
     // 用已预热的真实设置播种首帧，避免进书先闪一帧浅色默认主题再切深色
@@ -378,6 +382,10 @@ class ReaderViewModel(
 
     /** 本书的书签（未删除，按位置排）。只给菜单的书签面板收集，独立一条流，理由同 [toc] */
     val bookmarks: StateFlow<List<BookmarkEntity>> = bookmarkRepo.observeBookmarks(bookId)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** 本书的笔记（未删除，按位置排）。只给菜单的笔记面板收集，独立一条流，理由同 [bookmarks] */
+    val notes: StateFlow<List<NoteEntity>> = noteRepo.observeNotes(bookId)
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     /**
@@ -1081,6 +1089,54 @@ class ReaderViewModel(
         viewModelScope.launch {
             bookmarkRepo.deleteBookmark(id)
             messageBus.emit("已删除书签")
+        }
+    }
+
+    // ---------- 笔记 ----------
+
+    /**
+     * 给长按选区记一条笔记。[selection] 的起止是**排版（展示）坐标**：段内偏移 + 段在章内的
+     * 起点（elementOffsets）才是章内展示偏移，再经 textOffsets 换回**原文坐标**才落库 ——
+     * 存展示坐标的话，开关一次繁简转换，锚点就全飘了（同 [openTextMatch] 的换算）。
+     * 选区可以跨段：起点取起点段、终点取终点段，中间的段自然落在起止之间。
+     *
+     * 这一章不在分页缓存里（选区所在的页刚被挤出窗口）就放弃并说一声 —— 拿不到 elementOffsets
+     * 就没法换算，硬存一个错坐标比不存更坏。
+     */
+    fun addNote(selection: TextSelection, chapterIndex: Int, noteText: String) {
+        val text = noteText.trim()
+        if (text.isEmpty() || selection.isEmpty) return
+        val result = paginated[chapterIndex]
+        val startElement = result?.elementOffsets?.getOrNull(selection.elementIndex)
+        val endElement = result?.elementOffsets?.getOrNull(selection.endElementIndex)
+        if (result == null || startElement == null || endElement == null) {
+            viewModelScope.launch { messageBus.emit("正文已变化，请重新选择") }
+            return
+        }
+        val start = result.textOffsets.toOriginal(startElement + selection.start)
+        val end = result.textOffsets.toOriginal(endElement + selection.end)
+        if (end <= start) return
+        val title = _state.value.toc.firstOrNull { it.index == chapterIndex }?.title
+            ?: _state.value.chapterTitle
+        viewModelScope.launch {
+            noteRepo.addNote(bookId, chapterIndex, start, end, title, selection.text, text)
+            messageBus.emit("已保存笔记")
+        }
+    }
+
+    fun updateNote(id: String, noteText: String) {
+        val text = noteText.trim()
+        if (text.isEmpty()) return
+        viewModelScope.launch {
+            noteRepo.updateNoteText(id, text)
+            messageBus.emit("已保存笔记")
+        }
+    }
+
+    fun deleteNote(id: String) {
+        viewModelScope.launch {
+            noteRepo.deleteNote(id)
+            messageBus.emit("已删除笔记")
         }
     }
 

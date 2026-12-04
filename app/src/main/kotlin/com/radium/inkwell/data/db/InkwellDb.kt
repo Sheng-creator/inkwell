@@ -10,6 +10,7 @@ import com.radium.inkwell.data.db.dao.BookmarkDao
 import com.radium.inkwell.data.db.dao.BookSourceDao
 import com.radium.inkwell.data.db.dao.BookSourceHitDao
 import com.radium.inkwell.data.db.dao.ChapterDao
+import com.radium.inkwell.data.db.dao.NoteDao
 import com.radium.inkwell.data.db.dao.ReplaceRuleDao
 import com.radium.inkwell.data.db.dao.RssArticleDao
 import com.radium.inkwell.data.db.dao.RssSourceDao
@@ -20,6 +21,7 @@ import com.radium.inkwell.data.db.entity.BookmarkEntity
 import com.radium.inkwell.data.db.entity.BookSourceEntity
 import com.radium.inkwell.data.db.entity.BookSourceHitEntity
 import com.radium.inkwell.data.db.entity.ChapterEntity
+import com.radium.inkwell.data.db.entity.NoteEntity
 import com.radium.inkwell.data.db.entity.ReplaceRuleEntity
 import com.radium.inkwell.data.db.entity.RssArticleEntity
 import com.radium.inkwell.data.db.entity.RssSourceEntity
@@ -38,8 +40,9 @@ import com.radium.inkwell.data.db.entity.SourceReadHealthEntity
         RssArticleEntity::class,
         SourceReadHealthEntity::class,
         BookmarkEntity::class,
+        NoteEntity::class,
     ],
-    version = 28,
+    version = 29,
     exportSchema = true,
 )
 abstract class InkwellDb : RoomDatabase() {
@@ -53,8 +56,26 @@ abstract class InkwellDb : RoomDatabase() {
     abstract fun rssArticleDao(): RssArticleDao
     abstract fun sourceReadHealthDao(): SourceReadHealthDao
     abstract fun bookmarkDao(): BookmarkDao
+    abstract fun noteDao(): NoteDao
 
     companion object {
+        /**
+         * 笔记落库：锚在长按选区上（章 + 原文起止偏移），带软删墓碑，为多端同步预留。
+         * 纯新增表，老数据一行不动。语句逐字照抄 Room 生成风格，理由同 [MIGRATION_27_28]。
+         */
+        val MIGRATION_28_29 = object : Migration(28, 29) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `notes` (`id` TEXT NOT NULL, `bookId` TEXT NOT NULL, " +
+                        "`chapterIndex` INTEGER NOT NULL, `charOffsetStart` INTEGER NOT NULL, `charOffsetEnd` INTEGER NOT NULL, " +
+                        "`chapterTitle` TEXT NOT NULL, `excerpt` TEXT NOT NULL, `noteText` TEXT NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                        "`deletedAt` INTEGER, PRIMARY KEY(`id`))",
+                )
+                connection.execSQL("CREATE INDEX IF NOT EXISTS `idx_notes_bookId` ON `notes` (`bookId`)")
+            }
+        }
+
         /**
          * 书签重新落库（beta.26 撤掉过一轮）：这次带软删墓碑（deletedAt），为多端同步预留。
          * 纯新增表，老数据一行不动。
@@ -439,6 +460,7 @@ abstract class InkwellDb : RoomDatabase() {
             MIGRATION_25_26,
             MIGRATION_26_27,
             MIGRATION_27_28,
+            MIGRATION_28_29,
         )
     }
 }

@@ -10,6 +10,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.layout.ContentScale
 import coil3.compose.AsyncImage
 import com.radium.inkwell.data.db.entity.BookmarkEntity
+import com.radium.inkwell.data.db.entity.NoteEntity
 import com.radium.inkwell.data.repo.ReaderBackgroundStore
 import com.radium.inkwell.ui.components.AppAlertDialog
 import com.radium.inkwell.ui.components.AppIcons
@@ -179,6 +180,10 @@ internal fun ReaderMenu(
     onAddBookmark: () -> Unit,
     onDeleteBookmark: (String) -> Unit,
     onGotoBookmark: (BookmarkEntity) -> Unit,
+    notes: StateFlow<List<NoteEntity>>,
+    onDeleteNote: (String) -> Unit,
+    onUpdateNote: (String, String) -> Unit,
+    onGotoNote: (NoteEntity) -> Unit,
     onApplyTocRule: suspend (BookTocRule) -> Unit,
     onExit: () -> Unit,
     onGotoChapter: (Int) -> Unit,
@@ -211,6 +216,8 @@ internal fun ReaderMenu(
 ) {
     var showToc by remember { mutableStateOf(false) }
     var showBookmarks by remember { mutableStateOf(false) }
+    var showNotes by remember { mutableStateOf(false) }
+    var editingNote by remember { mutableStateOf<NoteEntity?>(null) }
     var showSettings by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf<SettingsSlider?>(null) }
     var showMore by remember { mutableStateOf(false) }
@@ -229,13 +236,15 @@ internal fun ReaderMenu(
         if (!visible) {
             showToc = false
             showBookmarks = false
+            showNotes = false
+            editingNote = null
             showSettings = false
             dragging = null
             showMore = false
         }
     }
-    LaunchedEffect(showToc, showBookmarks, showSettings) {
-        onReaderSheetOpen(showToc || showBookmarks || showSettings)
+    LaunchedEffect(showToc, showBookmarks, showNotes, showSettings) {
+        onReaderSheetOpen(showToc || showBookmarks || showNotes || showSettings)
     }
 
     // 菜单这一层靠**色阶 + 毛玻璃**跟纸面分开，不靠阴影和蒙层：
@@ -278,6 +287,7 @@ internal fun ReaderMenu(
                             !scrollMode &&
                             !showToc &&
                             !showBookmarks &&
+                            !showNotes &&
                             !showSettings &&
                             overlay.sourceCandidates == null,
                         slopPx = slopPx,
@@ -370,6 +380,12 @@ internal fun ReaderMenu(
                                         AppMenuItem(
                                             text = "书签",
                                             onClick = { showBookmarks = true },
+                                        ),
+                                    )
+                                    add(
+                                        AppMenuItem(
+                                            text = "笔记",
+                                            onClick = { showNotes = true },
                                         ),
                                     )
                                     add(
@@ -478,6 +494,31 @@ internal fun ReaderMenu(
             // 与目录跳章一样立即关菜单，不等面板退场
             onSelect = { showBookmarks = false; onGotoBookmark(it); onDismiss() },
             onDelete = onDeleteBookmark,
+        )
+    }
+
+    if (showNotes) {
+        val noteItems by notes.collectAsStateWithLifecycle()
+        ReaderNotesSheet(
+            notes = noteItems,
+            onDismiss = { showNotes = false },
+            // 与目录跳章一样立即关菜单，不等面板退场
+            onSelect = { showNotes = false; onGotoNote(it); onDismiss() },
+            onEdit = { editingNote = it },
+            onDelete = onDeleteNote,
+        )
+    }
+
+    editingNote?.let { note ->
+        ReaderNoteDialog(
+            excerpt = note.excerpt,
+            initialText = note.noteText,
+            title = "编辑笔记",
+            onConfirm = { text ->
+                editingNote = null
+                onUpdateNote(note.id, text)
+            },
+            onDismiss = { editingNote = null },
         )
     }
 

@@ -46,8 +46,8 @@ import com.radium.inkwell.ui.components.smallGlassStroke
  *
  * 调用方把工具条放在页脚上方，挡住选区手柄时向上避让。
  *
- * 选区跨了段（[canPurify] = false）时保留复制和翻译：净化规则逐段匹配，带换行的原文删不掉也换不了，
- * 留着两个按钮点了只会建出一条永远不生效的规则。
+ * 选区跨了段（[canPurify] = false）时保留复制、翻译和笔记：净化规则逐段匹配，带换行的原文删不掉也换不了，
+ * 留着两个按钮点了只会建出一条永远不生效的规则。笔记不靠文本匹配（锚的是起止偏移），跨段照样能记。
  *
  * @param replacePreview 原文 → 本章的命中数与预览，见 [ReplaceTextDialog]
  * @param onReplace (原文, 换成)；换成为空就是删掉
@@ -58,6 +58,7 @@ internal fun SelectionToolbar(
     canPurify: Boolean,
     onCopy: () -> Unit,
     onTranslate: () -> Unit,
+    onNote: () -> Unit,
     onStepBoundary: (SelectionEnd, Boolean) -> Boolean,
     onPurify: () -> Unit,
     onReplace: (find: String, replacement: String) -> Unit,
@@ -101,6 +102,7 @@ internal fun SelectionToolbar(
                 },
             )
             IconLabelButton(AppIcons.Translate, "翻译", onTranslate)
+            IconLabelButton(AppIcons.Notes, "笔记", onNote)
             // 最常用的动作：把这句话从本书里删掉
             if (canPurify) {
                 IconLabelButton(AppIcons.Clear, "删除", onPurify)

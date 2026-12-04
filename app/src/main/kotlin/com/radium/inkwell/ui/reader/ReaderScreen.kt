@@ -166,6 +166,9 @@ fun ReaderScreen(
     var showTextSearch by rememberSaveable { mutableStateOf(false) }
     var selection by remember { mutableStateOf<TextSelection?>(null) }
     var selectionTranslation by remember { mutableStateOf<SelectionTranslation?>(null) }
+    // 正在写笔记的选区 + 它所在的章：点「笔记」那一刻就定住，弹窗确认时页可能已经翻走，
+    // 章号不能等到确认时再现取（会记到别的章头上）
+    var noteDraft by remember { mutableStateOf<Pair<TextSelection, Int>?>(null) }
     val translationSelection = selectionTranslation?.takeIf {
         it.selection == selection && it.page?.spec == pageUi.page?.spec && it.page?.measured == pageUi.page?.measured
     }?.text
@@ -1027,6 +1030,10 @@ fun ReaderScreen(
                     viewModel.stopAutoFlip()
                     selectionTranslation = SelectionTranslation(sel, pageUi.page, selectionPage?.readableSelectionText(sel) ?: sel.text)
                 },
+                onNote = {
+                    viewModel.stopAutoFlip()
+                    noteDraft = sel to (selectionPage?.spec?.chapterIndex ?: pageUi.chapterIndex)
+                },
                 onPurify = {
                     viewModel.purifySelection(sel.text)
                     clearSelection()
@@ -1047,6 +1054,21 @@ fun ReaderScreen(
                     },
                 ),
                 pageBackdrop = pageBackdrop,
+            )
+        }
+
+        noteDraft?.let { (sel, chapterIndex) ->
+            ReaderNoteDialog(
+                excerpt = sel.text,
+                initialText = "",
+                title = "添加笔记",
+                onConfirm = { text ->
+                    viewModel.addNote(sel, chapterIndex, text)
+                    noteDraft = null
+                    clearSelection()
+                },
+                // 取消回到药丸，选区还在（同选字替换的取消）
+                onDismiss = { noteDraft = null },
             )
         }
 
@@ -1141,6 +1163,10 @@ fun ReaderScreen(
             onAddBookmark = { viewModel.addBookmark() },
             onDeleteBookmark = { viewModel.deleteBookmark(it) },
             onGotoBookmark = { viewModel.gotoChapter(it.chapterIndex, it.charOffset) },
+            notes = viewModel.notes,
+            onDeleteNote = { viewModel.deleteNote(it) },
+            onUpdateNote = { id, text -> viewModel.updateNote(id, text) },
+            onGotoNote = { viewModel.gotoChapter(it.chapterIndex, it.charOffsetStart) },
             onApplyTocRule = viewModel::applyTocRule,
             onExit = requestExit,
             onGotoChapter = viewModel::jumpFromReaderMenu,
