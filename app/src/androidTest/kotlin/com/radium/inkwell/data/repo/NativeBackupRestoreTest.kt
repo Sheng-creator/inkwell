@@ -69,9 +69,12 @@ class NativeBackupRestoreTest {
                 val sourceDao = db.bookSourceDao()
                 val books = BookRepository(context, db, bookDao, chapterDao, db.bookSourceHitDao(),
                     db.replaceRuleDao(), BookParserRegistry(emptyList()), cache)
-                val dav = WebDavRepository(db, bookDao, chapterDao, sourceDao, db.rssSourceDao(),
-                    cache, prefs, ReaderPrefs(context), AppPrefs(context), ReplaceRuleRepository(db.replaceRuleDao()),
-                    LocalNetworkAccess(context), books, OkHttpClient(), ReadingStatsRepository(db, db.readingStatDao(), prefs))
+                val replaceRules = ReplaceRuleRepository(db.replaceRuleDao())
+                val store = LegacyBackupStore(db, bookDao, chapterDao, sourceDao, db.rssSourceDao(),
+                    db.bookmarkDao(), db.noteDao(), cache, ReaderPrefs(context), AppPrefs(context), replaceRules,
+                    ReadingStatsRepository(db, db.readingStatDao(), prefs), books) { prefs.deviceId() }
+                val dav = WebDavRepository(db, bookDao, chapterDao, sourceDao,
+                    cache, prefs, replaceRules, LocalNetworkAccess(context), books, OkHttpClient(), store)
                 val engine = BookSourceEngine(SourceHttpClient(allowPrivateNetwork = true))
                 val health = SourceReadHealth(db.sourceReadHealthDao(), scope)
                 val netBooks = NetBookRepository(db, bookDao, chapterDao, engine, cache, health, dav::nativeAnchor)

@@ -30,7 +30,7 @@ class WebDavClient(
     private val password: String,
     http: OkHttpClient = OkHttpClient(),
     certificate: WebDavCertificatePin? = null,
-) {
+) : BackupTransport {
     /**
      * 备份体积可观（整个书架 + 全部书源的 JSON），慢网上传要时间，所以**不设 callTimeout**；
      * 但连接和逐段读写必须有限 —— 服务器半死不活时（NAS 休眠、坚果云限流）不能让同步永远挂着，
@@ -123,7 +123,7 @@ class WebDavClient(
     /** 文件与版本必须来自同一次 GET，不能拿另一次 HEAD 的版本给这份正文作担保。 */
     data class Snapshot(val bytes: ByteArray, val etag: String?)
 
-    suspend fun getSnapshot(path: String, limit: Int? = null): Snapshot? {
+    override suspend fun getSnapshot(path: String, limit: Int?): Snapshot? {
         execute(request(path).header("Accept-Encoding", "identity").get().build()).use { response ->
             return when {
                 response.code == 404 || response.code == 409 -> null
@@ -146,7 +146,7 @@ class WebDavClient(
      * 条件更新使用同一次 GET 取得的 ETag，412 交给上层重读并合并。
      * 版本标记只认写入响应自身的 ETag，随后 HEAD 可能已经看到别的设备的上传。
      */
-    suspend fun putConditional(path: String, bytes: ByteArray, etag: String?): String? {
+    override suspend fun putConditional(path: String, bytes: ByteArray, etag: String?): String? {
         val builder = request(path).put(bytes.toRequestBody("application/gzip".toMediaType()))
         if (etag == null) builder.header("If-None-Match", "*") else builder.header("If-Match", etag)
         execute(builder.build()).use { response ->

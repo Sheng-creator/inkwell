@@ -81,6 +81,7 @@ fun SettingsScreen(
     onOpenTranslationModels: () -> Unit,
     onOpenRss: () -> Unit,
     onOpenWebDav: () -> Unit,
+    onOpenDriveSync: () -> Unit,
     onOpenAbout: () -> Unit,
 ) {
     val cache = koinInject<ChapterContentCache>()
@@ -215,6 +216,12 @@ fun SettingsScreen(
                             icon = AppIcons.UploadCloud,
                             onClick = onOpenWebDav,
                             position = SettingGroupPosition.First,
+                        )
+                        SettingRow(
+                            title = "Google Drive 同步",
+                            icon = AppIcons.UploadCloud,
+                            onClick = onOpenDriveSync,
+                            position = SettingGroupPosition.Middle,
                         )
                         SpinnerSettingRow(
                             title = "自动清理已读缓存",

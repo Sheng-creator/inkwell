@@ -148,6 +148,9 @@ data object ThemeSettingsRoute : NavKey
 data object WebDavSettingsRoute : NavKey
 
 @Serializable
+data object DriveSyncSettingsRoute : NavKey
+
+@Serializable
 data object FeedbackRoute : NavKey
 
 @Serializable
@@ -187,6 +190,7 @@ internal fun NavKey?.diagnosticName(): String = when (this) {
     is AboutSettingsRoute -> "about"
     is ThemeSettingsRoute -> "theme_settings"
     is WebDavSettingsRoute -> "webdav"
+    is DriveSyncSettingsRoute -> "drive_sync"
     is FeedbackRoute -> "feedback"
     is FeedbackHistoryRoute -> "feedback_history"
     is FeedbackDiscussionRoute -> "feedback_discussion"
@@ -233,6 +237,7 @@ internal fun NavKey.settingsDetailDepth(): Int? = when (this) {
     is TranslationModelsRoute,
     is AboutSettingsRoute,
     is WebDavSettingsRoute,
+    is DriveSyncSettingsRoute,
     is RssSourceRoute,
     -> 2
 

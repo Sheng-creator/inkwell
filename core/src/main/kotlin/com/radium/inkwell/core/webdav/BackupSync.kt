@@ -7,10 +7,21 @@ import kotlinx.coroutines.CancellationException
  * 一次可重试的读、合并、条件写入。放在纯 JVM 层，用两个客户端交错请求验证，
  * 不把多设备竞争留给真机上的偶然时序。服务器仍需正确实现 HTTP 条件请求。
  */
-class BackupSync(
-    private val client: WebDavClient,
-    private val validateRemote: (BackupPayload) -> Unit = {},
+class BackupSync private constructor(
+    private val transport: BackupTransport,
+    /** 设备备份（runDevices）是 WebDAV 专有形态，Drive 通道为 null */
+    private val webDavClient: WebDavClient?,
+    private val validateRemote: (BackupPayload) -> Unit,
 ) {
+    constructor(
+        client: WebDavClient,
+        validateRemote: (BackupPayload) -> Unit = {},
+    ) : this(client, client, validateRemote)
+
+    constructor(
+        transport: BackupTransport,
+        validateRemote: (BackupPayload) -> Unit = {},
+    ) : this(transport, null, validateRemote)
     data class Result(val remoteVersion: String?)
 
     suspend fun run(
@@ -63,7 +74,7 @@ class BackupSync(
         prepareRemote: suspend (BackupPayload, BackupPayload?) -> BackupPayload? = { _, remote -> remote },
     ): Result {
         repeat(3) {
-            val snapshot = client.getSnapshot(path)
+            val snapshot = transport.getSnapshot(path)
             val remote = snapshot?.let { decode(it.bytes) }
             val current = local()
             val merged = prepareRemote(current, remote)?.let { BackupMerger.merge(current, it) }
@@ -78,7 +89,7 @@ class BackupSync(
             }
             val encoded = BackupCodec.encode(payload)
             try {
-                val written = client.putConditional(path, encoded, snapshot?.etag)
+                val written = transport.putConditional(path, encoded, snapshot?.etag)
                 return Result(written?.let { "etag:$it" })
             } catch (e: WebDavClient.WebDavException) {
                 if (e.code != 412) throw e
@@ -86,7 +97,7 @@ class BackupSync(
             } catch (e: IOException) {
                 // 响应可以在服务器提交后丢失。只读回确认，下一次同步再决定是否需要写入。
                 val confirmed = try {
-                    client.getSnapshot(path)?.takeIf { it.bytes.contentEquals(encoded) }
+                    transport.getSnapshot(path)?.takeIf { it.bytes.contentEquals(encoded) }
                 } catch (_: IOException) {
                     null
                 }
@@ -104,6 +115,7 @@ class BackupSync(
         local: suspend () -> BackupPayload,
         apply: suspend (BackupMerger.MergeResult) -> Unit,
     ): Result {
+        val client = webDavClient ?: throw IOException("设备备份需要 WebDAV 传输")
         val devices = DeviceBackups(client, device, DeviceBackups.Kind.LEGACY)
         var remote = client.getSnapshot(path, DeviceBackups.Kind.LEGACY.limit)?.let { decode(it.bytes) }
         val own = mutableListOf<Pair<String, BackupPayload>>()

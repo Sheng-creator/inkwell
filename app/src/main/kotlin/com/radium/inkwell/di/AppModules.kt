@@ -10,6 +10,8 @@ import com.radium.inkwell.core.source.SourceHttpClient
 import com.radium.inkwell.data.db.InkwellDb
 import com.radium.inkwell.data.prefs.ReaderPrefs
 import com.radium.inkwell.data.prefs.WebDavPrefs
+import com.radium.inkwell.data.prefs.DrivePrefs
+import com.radium.inkwell.data.net.GoogleDriveAuth
 import com.radium.inkwell.data.repo.BookRepository
 import com.radium.inkwell.data.repo.BookmarkRepository
 import com.radium.inkwell.data.repo.NoteRepository
@@ -20,6 +22,8 @@ import com.radium.inkwell.data.repo.SourceReadHealth
 import com.radium.inkwell.data.repo.NetBookRepository
 import com.radium.inkwell.data.repo.ReplaceRuleRepository
 import com.radium.inkwell.data.repo.WebDavRepository
+import com.radium.inkwell.data.repo.DriveSyncRepository
+import com.radium.inkwell.data.repo.LegacyBackupStore
 import com.radium.inkwell.data.source.SourceLoginSessions
 import com.radium.inkwell.ui.bookshelf.BookshelfViewModel
 import com.radium.inkwell.ui.reader.ReaderViewModel
@@ -27,6 +31,7 @@ import com.radium.inkwell.ui.search.SearchViewModel
 import com.radium.inkwell.ui.sourcedetail.SourceDetailViewModel
 import com.radium.inkwell.ui.sourcemanage.SourceManageViewModel
 import com.radium.inkwell.ui.webdav.WebDavViewModel
+import com.radium.inkwell.ui.drive.DriveSyncViewModel
 import com.radium.inkwell.util.KeyEventBus
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.module.dsl.viewModel
@@ -77,6 +82,8 @@ val appModule = module {
         )
     }
     single { WebDavPrefs(androidContext()) }
+    single { DrivePrefs(androidContext()) }
+    single { GoogleDriveAuth(androidContext()) }
     single { com.radium.inkwell.data.prefs.AppPrefs(androidContext()) }
     single { com.radium.inkwell.util.RunLogRecorder(androidContext()) }
     single { KeyEventBus() }
@@ -174,7 +181,14 @@ val appModule = module {
     single { NetBookRepository(get(), get(), get(), get(), get(), get(), get<WebDavRepository>()::nativeAnchor) }
     single { AutoSourceSwitcher(get(), get()) }
     single { com.radium.inkwell.util.LocalNetworkAccess(androidContext()) }
-    single { WebDavRepository(get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get()) }
+    // Legacy 载荷的组装/写回：WebDAV 与 Google Drive 两条同步通道共用（参数顺序 = 构造顺序，末尾 lambda 是 deviceId）
+    single {
+        LegacyBackupStore(
+            get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(),
+        ) { get<WebDavPrefs>().deviceId() }
+    }
+    single { WebDavRepository(get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get()) }
+    single { DriveSyncRepository(get(), get(), get(), get()) }
     single { com.radium.inkwell.data.repo.LocalBookBackupRepository(get(), get(), get()) }
     single { com.radium.inkwell.data.net.OfficialWebDavClient(get()) }
     single { com.radium.inkwell.data.repo.OfficialWebDavRepository(get(), get()) }
@@ -197,6 +211,7 @@ val appModule = module {
     viewModel { (sourceId: String) -> SourceDetailViewModel(sourceId, get(), get(), get(), get()) }
     viewModel { com.radium.inkwell.ui.sourcewizard.SourceWizardViewModel(get(), get(), get(), get()) }
     viewModel { WebDavViewModel(get(), get(), get(), get(), get()) }
+    viewModel { DriveSyncViewModel(get(), get(), get()) }
     viewModel { com.radium.inkwell.ui.feedback.FeedbackViewModel(androidContext(), get(), get(), get()) }
     viewModel { com.radium.inkwell.ui.settings.DeveloperViewModel(get(), get()) }
     viewModel { com.radium.inkwell.ui.stats.ReadingStatsViewModel(get(), get()) }

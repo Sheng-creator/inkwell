@@ -90,6 +90,8 @@ import com.radium.inkwell.ui.sourcemanage.SourceManageScreen
 import com.radium.inkwell.ui.sourcemanage.SourceManageViewModel
 import com.radium.inkwell.ui.webdav.WebDavSettingsScreen
 import com.radium.inkwell.ui.webdav.WebDavViewModel
+import com.radium.inkwell.ui.drive.DriveSyncSettingsScreen
+import com.radium.inkwell.ui.drive.DriveSyncViewModel
 import org.koin.compose.viewmodel.koinViewModel
 import org.koin.core.parameter.parametersOf
 import top.yukonga.miuix.kmp.basic.Text
@@ -414,6 +416,7 @@ fun InkwellNavDisplay(
                     onOpenTranslationModels = { nav.go(TranslationModelsRoute) },
                     onOpenRss = { nav.go(RssSourceRoute) },
                     onOpenWebDav = { nav.go(WebDavSettingsRoute) },
+                    onOpenDriveSync = { nav.go(DriveSyncSettingsRoute) },
                     onOpenAbout = { nav.go(AboutSettingsRoute) },
                 )
             }
@@ -527,6 +530,12 @@ fun InkwellNavDisplay(
             ) {
                 val vm = koinViewModel<WebDavViewModel>()
                 WebDavSettingsScreen(onBack = { nav.back() }, viewModel = vm)
+            }
+            entry<DriveSyncSettingsRoute>(
+                metadata = ListDetailSceneStrategy.detailPane(sceneKey = NavPaneGroup.SETTINGS),
+            ) {
+                val vm = koinViewModel<DriveSyncViewModel>()
+                DriveSyncSettingsScreen(onBack = { nav.back() }, viewModel = vm)
             }
             entry<FeedbackRoute>(
                 metadata = ListDetailSceneStrategy.extraPane(sceneKey = NavPaneGroup.SETTINGS),

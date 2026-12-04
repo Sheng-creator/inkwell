@@ -184,6 +184,8 @@ dependencies {
     implementation(libs.koin.compose.viewmodel)
 
     implementation(libs.okhttp)
+    // Google Drive 同步的授权（Authorization API）；传输本身走上面的 OkHttp 手写 Drive REST
+    implementation(libs.play.services.auth)
     implementation(libs.zxing.embedded)
     implementation(libs.zxing.core)
     implementation(libs.coil.compose)
