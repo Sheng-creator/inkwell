@@ -4,6 +4,7 @@ import com.radium.inkwell.core.model.ChapterContent
 import com.radium.inkwell.core.model.ContentElement
 import com.radium.inkwell.core.model.asParagraph
 import com.radium.inkwell.reader.measure.MeasuredParagraph
+import com.radium.inkwell.reader.measure.InlineImageSpan
 import com.radium.inkwell.reader.measure.ResolvedTextStyle
 import com.radium.inkwell.reader.measure.TextMeasureFacade
 
@@ -31,6 +32,8 @@ class Paginator(private val measurer: TextMeasureFacade) {
          * 翻页时若已在最后一页且 !complete，不要跳下一章 —— 下一页马上就来。
          */
         val complete: Boolean = true,
+        val elementOffsets: IntArray = intArrayOf(),
+        val textOffsets: ChapterTextOffsets = ChapterTextOffsets.Identity,
     )
 
     /**
@@ -42,6 +45,7 @@ class Paginator(private val measurer: TextMeasureFacade) {
      *   排版是纯 CPU 循环、没有挂起点，协程取消对它无效：不问这一句的话，连点几下 A+，
      *   每一档都要把整章排完、还一路占着测量锁，新字号排在它们后面干等。
      * @param images 每张图的尺寸或占位方式（只在 [LayoutSpec.showImages] 开着时问）。null = 不排这张。
+     * @param displayTitle 用于排版和页眉的标题，可隐藏原始 [title] 中的卷名。正文偏移继续从原始标题末尾起算。
      */
     fun paginate(
         chapterIndex: Int,
@@ -51,15 +55,18 @@ class Paginator(private val measurer: TextMeasureFacade) {
         notifyAfterChar: Int = 0,
         onPartial: ((Result) -> Unit)? = null,
         isAbandoned: () -> Boolean = { false },
+        displayTitle: String = title,
+        textOffsets: ChapterTextOffsets = ChapterTextOffsets.Identity,
         images: (ContentElement.Image) -> ImageInfo? = { null },
     ): Result {
         val elements = buildList {
-            add(TitleElement(title))
+            add(TitleElement(displayTitle))
             // 代码、列表、引用只有订阅文章有，书里不会出现；万一出现也排成段落，别在下面的 when 里悄悄漏掉。
             // 一对一换，下标不变（PageItem.elementIndex 指的还是同一块）
             addAll(content.elements.map { it.asParagraph() })
         }
         val measured = HashMap<Int, MeasuredParagraph>()
+        val elementOffsets = IntArray(elements.size + 1)
         val pages = mutableListOf<PageSpec>()
         var cursor = PageCursor(spec)
         var charOffset = 0
@@ -78,18 +85,24 @@ class Paginator(private val measurer: TextMeasureFacade) {
             // 目标偏移落在一个跨页的长段里（大字号、文学类 EPUB 很常见）时，pageIndexFor 会把目标
             // 夹到这段开头之前 —— 先出的是前一页、还顺手把进度挪了过去，排完再跳回来。
             PaginatedChapter(
-                chapterIndex, title, pages.toList(),
+                chapterIndex, displayTitle, pages.toList(),
                 if (complete) charOffset else maxOf(charOffset, pages.lastOrNull()?.endCharOffset ?: 0),
+                if (complete) content.anchors.mapValues { (_, index) -> elementOffsets[index + 1] } else emptyMap(),
+                if (complete) content.anchors else emptyMap(),
             ),
             // 完整结果不再拷测量表：paginate 返回后不会再往里写。中途回调必须拷一份，
             // 否则 Default 线程继续 put 时，主线程若正在遍历会 ConcurrentModification。
             if (complete) measured else HashMap(measured),
             complete,
+            if (complete) elementOffsets else intArrayOf(),
+            textOffsets,
         )
 
         fun sealPage(endOfChapter: Boolean) {
             if (!cursor.isEmpty) {
-                pages += cursor.seal(chapterIndex, pages.size, keepTrailingGap = !endOfChapter)
+                val page = cursor.seal(chapterIndex, pages.size, keepTrailingGap = !endOfChapter)
+                // 缩短后的标题第一行指向原文中的章序，章首页仍覆盖被隐藏的卷名前缀。
+                pages += if (pages.isEmpty() && displayTitle != title) page.copy(startCharOffset = 0) else page
                 cursor = PageCursor(spec)
                 // 目标偏移已经落在已封页里 → 先让 UI 出这一屏，余下继续排
                 if (partialCb != null && !partialEmitted && notifyAfterChar < pages.last().endCharOffset) {
@@ -104,21 +117,25 @@ class Paginator(private val measurer: TextMeasureFacade) {
 
         elements.forEachIndexed { idx, element ->
             if (isAbandoned()) return snapshot(complete = false)
+            elementOffsets[idx] = charOffset
             when (element) {
                 is TitleElement -> {
                     if (element.text.isNotBlank()) {
                         val mp = measurer.measureParagraph(element.text, titleStyle, spec.contentWidthPx)
                         measured[idx] = mp
                         cursor.addLeadingSpace(spec.titleTopSpacingPx)
-                        placeParagraph(idx, element.text.length, mp, spec, cursor, charOffset,
+                        val titleOffset = title.indexOf(displayTitle).coerceAtLeast(0)
+                        placeParagraph(idx, element.text.length, mp, spec, cursor, titleOffset,
                             isTitle = true, onSeal = ::seal, currentCursor = { cursor })
                         cursor.addGap(spec.paragraphSpacingPx * 1.5f)
                     }
-                    charOffset += element.text.length
+                    charOffset += title.length
+                    cursor.noteCharEnd(charOffset)
                 }
                 is ContentElement.Paragraph -> {
-                    if (element.text.isNotBlank()) {
-                        val mp = measurer.measureParagraph(element.text, bodyStyle, spec.contentWidthPx)
+                    val inlineImages = inlineImageSpans(element, spec, images)
+                    if (element.text.isNotBlank() || inlineImages.isNotEmpty()) {
+                        val mp = measurer.measureParagraph(element.text, bodyStyle, spec.contentWidthPx, inlineImages)
                         measured[idx] = mp
                         placeParagraph(idx, element.text.length, mp, spec, cursor, charOffset,
                             isTitle = false, onSeal = ::seal, currentCursor = { cursor })
@@ -176,12 +193,41 @@ class Paginator(private val measurer: TextMeasureFacade) {
                 }
             }
         }
+        elementOffsets[elements.size] = charOffset
         sealPage(endOfChapter = true)
         if (pages.isEmpty()) {
             // 空章节兜底：产出一个空页，游标语义不塌
             pages += PageSpec(chapterIndex, 0, emptyList(), 0, 0)
         }
         return snapshot(complete = true)
+    }
+
+    private fun inlineImageSpans(
+        element: ContentElement.Paragraph,
+        spec: LayoutSpec,
+        images: (ContentElement.Image) -> ImageInfo?,
+    ): List<InlineImageSpan> = element.inlineImages.mapNotNull { inline ->
+        val before = if (inline.spaceBefore) spec.fontSizePx / 4f else 0f
+        val after = if (inline.spaceAfter) spec.fontSizePx / 4f else 0f
+        val availableWidth = (spec.contentWidthPx - spec.fontSizePx * spec.firstLineIndentEm -
+            before - after - 1f).coerceAtLeast(1f)
+        val size = when (val info = if (spec.showImages) images(inline.image) else null) {
+            is ImageInfo.Sized -> {
+                val scale = minOf(spec.fontSizePx / info.height, availableWidth / info.width)
+                ImageSize(info.width * scale, info.height * scale)
+            }
+            is ImageInfo.Reserved -> {
+                val side = minOf(spec.fontSizePx, availableWidth)
+                ImageSize(side, side)
+            }
+            else -> null
+        }
+        if (size != null) {
+            InlineImageSpan(inline.offset, inline.image.resourceId, size.width, size.height, before, after)
+        } else {
+            // 图片隐藏或资源缺失时保留词间空白，字符进度仍按原文计算。
+            if (before + after == 0f) null else InlineImageSpan(inline.offset, null, 0f, 0f, maxOf(before, after), 0f)
+        }
     }
 
     private inline fun placeParagraph(
@@ -339,6 +385,19 @@ internal class PageCursor(private val spec: LayoutSpec) {
         val endLine = lineRange.last
         val height = mp.lineBottom(endLine) - mp.lineTop(startLine)
         items += PageItem.TextSlice(elementIndex, startLine, endLine, usedHeight, height, isTitle)
+        for (image in mp.inlineImages) {
+            if (image.line !in lineRange) continue
+            val resourceId = image.span.resourceId ?: continue
+            items += PageItem.ImageBox(
+                elementIndex = elementIndex,
+                resourceId = resourceId,
+                left = image.left,
+                top = usedHeight + image.top - mp.lineTop(startLine),
+                width = image.span.width,
+                height = image.span.height,
+                bitmapKey = -items.size,
+            )
+        }
         usedHeight += height
         contentBottom = usedHeight
         val sliceStart = elementCharBase + mp.lineStartOffset(startLine)

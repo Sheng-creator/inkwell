@@ -6,9 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -29,6 +27,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.radium.inkwell.data.db.entity.RssSourceEntity
+import com.radium.inkwell.ui.components.AppIcons
 import com.radium.inkwell.ui.components.AppAlertDialog
 import com.radium.inkwell.ui.components.AppDropdownMenu
 import com.radium.inkwell.ui.components.AppIconButton
@@ -37,6 +36,7 @@ import com.radium.inkwell.ui.components.AppMenuItem
 import com.radium.inkwell.ui.components.AppScaffold
 import com.radium.inkwell.ui.components.AppSnackbarHost
 import com.radium.inkwell.ui.components.AppToolbar
+import com.radium.inkwell.ui.components.SelectionToolbar
 import com.radium.inkwell.ui.components.BackButton
 import com.radium.inkwell.ui.components.BatchAction
 import com.radium.inkwell.ui.components.BatchActionBar
@@ -52,6 +52,7 @@ import com.radium.inkwell.ui.components.InlineTag
 import com.radium.inkwell.ui.components.ListSearchHeader
 import com.radium.inkwell.ui.components.LoadingState
 import com.radium.inkwell.ui.components.SettingFootnote
+import com.radium.inkwell.ui.components.SourceGroupDialog
 import com.radium.inkwell.ui.components.ToolbarTitle
 import com.radium.inkwell.ui.components.groupedCardItem
 import com.radium.inkwell.ui.components.highlightMatches
@@ -63,15 +64,6 @@ import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.SnackbarHostState
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Add
-import top.yukonga.miuix.kmp.icon.extended.Blocklist
-import top.yukonga.miuix.kmp.icon.extended.Close
-import top.yukonga.miuix.kmp.icon.extended.Delete
-import top.yukonga.miuix.kmp.icon.extended.Ok
-import top.yukonga.miuix.kmp.icon.extended.Search
-import top.yukonga.miuix.kmp.icon.extended.SelectAll
-import top.yukonga.miuix.kmp.icon.extended.Share
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
@@ -98,7 +90,6 @@ fun RssSourceScreen(
     var importText by remember { mutableStateOf("") }
     var confirmBatchDelete by remember { mutableStateOf(false) }
     var showGroupAssign by remember { mutableStateOf(false) }
-    var groupInput by remember { mutableStateOf("") }
     // 多选态底部操作条占掉的高度（BatchActionBar 量好报上来），垫到列表末尾
     var batchBarHeight by remember { mutableStateOf(0.dp) }
     val selectionMode = selected.isNotEmpty()
@@ -131,28 +122,19 @@ fun RssSourceScreen(
         }
     }
     AppScaffold(
+        avoidIme = true,
         // 两条都用窄栏（AppToolbar），不用 AppTopBar 的大标题折叠栏（同来源管理）：这页有多选态，
         // 上下文操作栏与常规栏来回切，高度不同进出多选就像跳了一下；大标题栏夹着搜索框也会忽高忽低
         containerColor = pageColor,
         topBar = {
             if (selectionMode) {
-                // HyperOS 编辑模式：顶栏只留 × · 已选 N 个 · 全选，批量动作在底部的操作条里（见 floatingToolbar）
-                AppToolbar(
-                    navigationIcon = {
-                        AppIconButton(onClick = viewModel::clearSelection) {
-                            Icon(MiuixIcons.Close, contentDescription = "退出多选")
-                        }
-                    },
+                SelectionToolbar(
+                    title = "已选 ${selected.size} 个",
                     containerColor = pageColor,
-                    actions = {
-                        AppIconButton(onClick = viewModel::selectAll) {
-                            Icon(MiuixIcons.SelectAll, contentDescription = "全选")
-                        }
-                    },
+                    onExit = viewModel::clearSelection,
+                    onSelectAll = viewModel::selectAll,
                     bottomContent = listHeader,
-                ) {
-                    ToolbarTitle("已选 ${selected.size} 个")
-                }
+                )
             } else AppToolbar(
                 navigationIcon = { BackButton(onClick = onBack) },
                 containerColor = pageColor,
@@ -170,7 +152,7 @@ fun RssSourceScreen(
                             }
                         } else {
                             AppIconButton(onClick = { showImportMenu = true }) {
-                                Icon(MiuixIcons.Add, contentDescription = "添加订阅源")
+                                Icon(AppIcons.Add, contentDescription = "添加订阅源")
                             }
                         }
                         AppDropdownMenu(
@@ -207,16 +189,13 @@ fun RssSourceScreen(
             BatchActionBar(
                 visible = selectionMode,
                 actions = listOf(
-                    BatchAction(MiuixIcons.Ok, "启用", onClick = { viewModel.setEnabledSelected(true) }),
-                    BatchAction(MiuixIcons.Blocklist, "禁用", onClick = { viewModel.setEnabledSelected(false) }),
-                    BatchAction(MiuixIcons.Share, "导出", onClick = viewModel::exportSelected),
-                    BatchAction(MiuixIcons.Delete, "删除", onClick = { confirmBatchDelete = true }, destructive = true),
+                    BatchAction(AppIcons.Ok, "启用", onClick = { viewModel.setEnabledSelected(true) }),
+                    BatchAction(AppIcons.Blocklist, "禁用", onClick = { viewModel.setEnabledSelected(false) }),
+                    BatchAction(AppIcons.Share, "导出", onClick = viewModel::exportSelected),
+                    BatchAction(AppIcons.Delete, "删除", onClick = { confirmBatchDelete = true }, destructive = true),
                 ),
                 more = listOf(
-                    AppMenuItem("设置分组", onClick = {
-                        groupInput = ""
-                        showGroupAssign = true
-                    }),
+                    AppMenuItem("设置分组", onClick = { showGroupAssign = true }),
                 ),
                 onHeightChange = { batchBarHeight = it },
             )
@@ -238,23 +217,20 @@ fun RssSourceScreen(
         } else if (l.visible.isEmpty()) {
             // 有订阅源、显示的却是空的，只可能是搜了或筛了：说一句并给出口，不是一片空白（同来源管理）
             EmptyState(
-                icon = MiuixIcons.Search,
+                icon = AppIcons.Search,
                 title = "没有符合条件的订阅源",
                 hint = "换个关键词，或放宽筛选条件",
                 actionLabel = "清除筛选",
                 onAction = viewModel::clearFilters,
-                modifier = Modifier.padding(padding).consumeWindowInsets(padding).imePadding(),
+                modifier = Modifier.padding(padding),
             )
         } else {
             // 只让开两侧：顶栏（连同压在下面的搜索、筛选）的高度垫在列表开头，列表滚到毛玻璃下面；
-            // 导航栏高度垫在末尾（见 AppScaffold）。顶栏里有搜索框：键盘弹起会盖住列表下半截，
-            // padding 里已含导航栏高度，标成已消费，免得键盘上方多一道空隙
+            // 导航栏高度垫在末尾，键盘弹出时由 AppScaffold 调整。
             LazyColumn(
                 Modifier
                     .fillMaxSize()
                     .padding(padding.horizontalOnly())
-                    .consumeWindowInsets(padding)
-                    .imePadding()
                     .pageScroll(),
                 contentPadding = PaddingValues(
                     top = padding.calculateTopPadding() + Dimens.gapS,
@@ -328,27 +304,9 @@ fun RssSourceScreen(
     }
 
     if (showGroupAssign) {
-        // 关掉时顺手清空：下次再开别还躺着上次的组名（同来源管理）
-        fun dismissGroupAssign() {
-            showGroupAssign = false
-            groupInput = ""
-        }
-        AppAlertDialog(
-            onDismissRequest = { dismissGroupAssign() },
-            title = "设置分组",
-            confirmText = "确定",
-            onConfirm = {
-                val name = groupInput
-                dismissGroupAssign()
-                viewModel.setGroupSelected(name)
-            },
-            content = {
-                CompactTextField(
-                    value = groupInput,
-                    onValueChange = { groupInput = it },
-                    placeholder = "分组名，留空则移出",
-                )
-            },
+        SourceGroupDialog(
+            onDismiss = { showGroupAssign = false },
+            onAssign = viewModel::setGroupSelected,
         )
     }
 

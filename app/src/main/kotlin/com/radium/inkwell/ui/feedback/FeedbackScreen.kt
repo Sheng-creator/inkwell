@@ -1,5 +1,6 @@
 package com.radium.inkwell.ui.feedback
 
+import com.radium.inkwell.ui.components.AppIcons
 import com.radium.inkwell.ui.components.horizontalOnly
 import com.radium.inkwell.ui.components.pageScroll
 import androidx.activity.compose.BackHandler
@@ -9,13 +10,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import top.yukonga.miuix.kmp.icon.MiuixIcons
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,7 +57,6 @@ import com.radium.inkwell.ui.components.AppScaffold
 import top.yukonga.miuix.kmp.basic.SnackbarHostState
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.icon.extended.Ok
 
 @Composable
 fun FeedbackScreen(
@@ -91,6 +88,7 @@ fun FeedbackScreen(
     val pageColor = settingsPageColor()
     val topBarScroll = rememberAppTopBarScroll()
     AppScaffold(
+        avoidIme = true,
         modifier = Modifier.topBarScroll(topBarScroll),
         containerColor = pageColor,
         topBar = { AppTopBar("意见反馈", topBarScroll, onBack = leave, containerColor = pageColor) },
@@ -113,10 +111,6 @@ fun FeedbackScreen(
                 .fillMaxSize()
                 // 顶栏、导航栏的高度都垫在滚动内容首尾：内容能滚到玻璃顶栏和手势条下面（见 AppScaffold）
                 .padding(padding.horizontalOnly())
-                // padding 里已含导航栏高度：先把这份 inset 标成已消费，下面的 imePadding 才不会把导航栏那截再算一遍（键盘上方多一道空隙）
-                .consumeWindowInsets(padding)
-                // edge-to-edge 下窗口不再自动 resize，键盘会盖住提交按钮；让出 IME 高度
-                .imePadding()
                 .pageScroll()
                 .verticalScroll(rememberScrollState(), overscrollEffect = null)
                 .padding(
@@ -279,7 +273,7 @@ private fun SubmittedState(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Icon(
-            MiuixIcons.Ok,
+            AppIcons.Ok,
             contentDescription = null,
             tint = MiuixTheme.colorScheme.primary,
             modifier = Modifier.size(Dimens.iconXL),

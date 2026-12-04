@@ -9,12 +9,13 @@ plugins {
 android {
     namespace = "com.radium.inkwell"
     compileSdk = 37
-    // Miuix 0.9.5-beta03 的 AAR 元数据要求 37.2。CI 三条工作流安装同一平台。
+    // Miuix 的 AAR 元数据要求 37.2。CI 三条工作流安装同一平台。
     compileSdkMinor = 2
 
     defaultConfig {
         applicationId = "com.radium.inkwell"
-        minSdk = 33
+        manifestPlaceholders["translationEnginePackage"] = "com.radium.inkwell.translationengine"
+        minSdk = 31
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         targetSdk = 37
         // 版本号单点配置在 gradle/libs.versions.toml 的 [versions] inkwell
@@ -55,6 +56,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            manifestPlaceholders["translationEnginePackage"] = "com.radium.inkwell.translationengine.debug"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -86,10 +90,22 @@ kotlin {
 // 这个 extra 拉起我们 —— 正式包里放着它，就是谁都能往用户书架上塞一本书，再经 WebDAV 扩散到所有设备。
 // 不能按 debuggable 判：baselineprofile 插件生成的 nonMinifiedRelease / benchmarkRelease 都不可调试，
 // 按它关掉，profile 就生成不出来了。默认值 false 在 res/values/profile_seed.xml。
+val sourceShareOrigin = providers.environmentVariable("INKWELL_SOURCE_ORIGIN")
+    .orElse("").map { it.trim().trimEnd('/') }
+
 androidComponents {
     // AGP 9 起 resValues 默认关闭，关着时下面的 put 只换来一句警告、什么都不生成
     finalizeDsl { android -> android.buildFeatures.resValues = true }
     onVariants { variant ->
+        variant.resValues.put(
+            variant.makeResValueKey("string", "source_share_origin"),
+            sourceShareOrigin.map { origin ->
+                require(origin.isEmpty() || Regex("""https://[a-z0-9.-]+(?::[0-9]+)?""").matches(origin)) {
+                    "INKWELL_SOURCE_ORIGIN 必须是 HTTPS origin"
+                }
+                com.android.build.api.variant.ResValue(origin, "允许直接预览书源的分享站 origin")
+            },
+        )
         if (variant.buildType == "nonMinifiedRelease" || variant.buildType == "benchmarkRelease") {
             variant.resValues.put(
                 variant.makeResValueKey("bool", "profile_seed_enabled"),
@@ -131,6 +147,7 @@ dependencies {
 
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
+    implementation(project(":translation-ipc"))
 
     val composeBom = platform(libs.compose.bom)
     implementation(composeBom)
@@ -139,7 +156,7 @@ dependencies {
     implementation(libs.compose.foundation)
     implementation(libs.miuix.ui)
     implementation(libs.miuix.preference)
-    implementation(libs.miuix.icons)
+    implementation(libs.miuix.icons.symbol)
     implementation(libs.miuix.blur)
     implementation(libs.miuix.material)
     implementation(libs.compose.material.icons)
@@ -167,6 +184,10 @@ dependencies {
     implementation(libs.koin.compose.viewmodel)
 
     implementation(libs.okhttp)
+    // Google Drive 同步的授权（Authorization API）；传输本身走上面的 OkHttp 手写 Drive REST
+    implementation(libs.play.services.auth)
+    implementation(libs.zxing.embedded)
+    implementation(libs.zxing.core)
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)
 

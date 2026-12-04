@@ -1,17 +1,29 @@
 package com.radium.inkwell.ui.components
 
+import android.os.Build
+import androidx.annotation.ChecksSdkIntAtLeast
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.blur.BlendColorEntry
@@ -31,6 +43,26 @@ import top.yukonga.miuix.kmp.utils.scrollEndHaptic
  */
 internal val LocalBarBackdrop = staticCompositionLocalOf<LayerBackdrop?> { null }
 
+@ChecksSdkIntAtLeast(api = Build.VERSION_CODES.TIRAMISU)
+internal fun supportsGlassEffects(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+
+@Composable
+internal fun rememberDeferredBarBlur(): Boolean {
+    if (!supportsGlassEffects()) return false
+    return produceState(false) {
+        // 先绘制顶栏和内容，再开始录制毛玻璃取样图层。
+        repeat(2) { withFrameNanos { } }
+        value = true
+    }.value
+}
+
+@Composable
+internal fun rememberGlassBackdrop(backgroundColor: Color = Color.Unspecified): LayerBackdrop? =
+    if (supportsGlassEffects()) rememberLayerBackdrop(backgroundColor = backgroundColor) else null
+
+internal fun Modifier.recordGlassBackdrop(backdrop: LayerBackdrop?): Modifier =
+    if (backdrop != null) layerBackdrop(backdrop) else this
+
 /**
  * 页面骨架：Miuix [Scaffold] + HyperOS 的顶栏毛玻璃。页面一律用它，别再直接铺 Miuix `Scaffold`。
  *
@@ -43,10 +75,11 @@ internal val LocalBarBackdrop = staticCompositionLocalOf<LayerBackdrop?> { null 
  * 外层照旧 `padding(padding)` 整块往下推的话，顶栏下面永远只有页面底色，模糊等于没做。
  * 不滚动的居中态（加载、空态、错误态）照旧整块 `padding(padding)`。
  *
- * 模糊要 RuntimeShader（API 33），我们 minSdk 33，不必做降级。
+ * 模糊要 RuntimeShader（API 33），Android 12 通过空背景层走实色顶栏。
  *
  * @param blurBars false 时退回实色顶栏：内容里有 WebView 这类不在 Compose 里画的东西时关掉 ——
  *   录不进图层，顶栏下面会是一片空白
+ * @param avoidIme 页面带输入框时用实际遮挡量缩小整个 Scaffold，列表、浮动按钮和提示一起让开键盘。
  * @param floatingToolbar 底部居中的悬浮工具条（多选态的 [BatchActionBar]）。Miuix Scaffold **不**把它算进
  *   给内容的 padding，列表末尾要自己再垫它的高度（见 [BatchActionBar]）
  */
@@ -59,29 +92,34 @@ fun AppScaffold(
     floatingToolbar: @Composable () -> Unit = {},
     containerColor: Color = MiuixTheme.colorScheme.surface,
     blurBars: Boolean = true,
+    avoidIme: Boolean = false,
     content: @Composable (PaddingValues) -> Unit,
 ) {
     // 录下来的内容自己不带底色（页面底是 Scaffold 画的，不在这一层里）：透明处先垫页面底，
     // 否则模糊时四周会渗进黑边（miuix-blur 文档点名的坑）
     val backdrop = if (blurBars) {
-        rememberLayerBackdrop {
-            drawRect(containerColor)
-            drawContent()
-        }
+        rememberGlassBackdrop(containerColor)
     } else {
         null
     }
+    val ime = WindowInsets.ime
+    val density = LocalDensity.current
+    val keyboardOpen = avoidIme && remember(ime, density) { derivedStateOf { ime.getBottom(density) > 0 } }.value
+    val systemBars = WindowInsets.systemBars
+    // 键盘已经盖住底部导航栏，滚动内容和浮动控件都不用再为它垫一截。
+    val contentInsets = if (keyboardOpen) systemBars.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal) else systemBars
     CompositionLocalProvider(LocalBarBackdrop provides backdrop) {
         Scaffold(
-            modifier = modifier,
+            modifier = if (avoidIme) modifier.fillMaxSize().imeViewport() else modifier,
             topBar = topBar,
             floatingActionButton = floatingActionButton,
             snackbarHost = snackbarHost,
             floatingToolbar = floatingToolbar,
             containerColor = containerColor,
+            contentWindowInsets = contentInsets,
         ) { padding ->
             CompositionLocalProvider(LocalBarBackdrop provides null) {
-                Box(if (backdrop != null) Modifier.fillMaxSize().layerBackdrop(backdrop) else Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize().recordGlassBackdrop(backdrop)) {
                     content(padding)
                 }
             }
@@ -134,9 +172,9 @@ private val BAR_GRADIENT = ProgressiveBlur.Top.copy(curve = 2.2f)
  *
  * 顶栏折叠照旧挂在 Scaffold 上（[topBarScroll]）：回弹层先把滚动量交给外层，顶栏收完 / 展开完才轮到它弹。
  */
-fun Modifier.pageScroll(): Modifier = this
+fun Modifier.pageScroll(onOffsetChanged: ((Float) -> Unit)? = null): Modifier = this
     .scrollEndHaptic()
-    .overScrollVertical()
+    .overScrollVertical(onOffsetChanged = onOffsetChanged)
 
 /**
  * Scaffold 给的内边距只留两侧（刘海 / 横屏导航栏）。配 [AppScaffold]：顶栏和导航栏的高度都垫进滚动内容的首尾，

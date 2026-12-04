@@ -33,6 +33,7 @@ import com.radium.inkwell.ui.components.AppAlertDialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
 import com.radium.inkwell.util.UsageLog
 import androidx.compose.ui.Alignment
@@ -54,7 +55,6 @@ import com.radium.inkwell.ui.components.Motion
 import com.radium.inkwell.ui.components.animationsEnabled
 import com.radium.inkwell.ui.detail.BookDetailScreen
 import com.radium.inkwell.ui.detail.BookDetailViewModel
-import com.radium.inkwell.ui.explore.ExploreScreen
 import androidx.navigationevent.NavigationEventTransitionState
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import com.radium.inkwell.ui.explore.ExploreViewModel
@@ -65,7 +65,9 @@ import com.radium.inkwell.ui.feedback.FeedbackViewModel
 import com.radium.inkwell.ui.preview.BookPreviewScreen
 import com.radium.inkwell.ui.preview.BookPreviewViewModel
 import com.radium.inkwell.ui.reader.ReaderScreen
+import com.radium.inkwell.ui.reader.ReaderSpeechService
 import com.radium.inkwell.ui.reader.ReaderViewModel
+import com.radium.inkwell.data.repo.BookRepository
 import com.radium.inkwell.ui.replace.ReplaceRuleScreen
 import com.radium.inkwell.ui.replace.ReplaceRuleViewModel
 import com.radium.inkwell.ui.rss.RssArticleScreen
@@ -79,6 +81,7 @@ import com.radium.inkwell.ui.search.SearchViewModel
 import com.radium.inkwell.ui.settings.AboutSettingsScreen
 import com.radium.inkwell.ui.settings.AppearanceSettingsScreen
 import com.radium.inkwell.ui.settings.ReadingSettingsScreen
+import com.radium.inkwell.ui.settings.TranslationModelsScreen
 import com.radium.inkwell.ui.settings.SettingsScreen
 import com.radium.inkwell.ui.settings.ThemeSettingsScreen
 import com.radium.inkwell.ui.sourcedetail.SourceDetailScreen
@@ -87,6 +90,8 @@ import com.radium.inkwell.ui.sourcemanage.SourceManageScreen
 import com.radium.inkwell.ui.sourcemanage.SourceManageViewModel
 import com.radium.inkwell.ui.webdav.WebDavSettingsScreen
 import com.radium.inkwell.ui.webdav.WebDavViewModel
+import com.radium.inkwell.ui.drive.DriveSyncSettingsScreen
+import com.radium.inkwell.ui.drive.DriveSyncViewModel
 import org.koin.compose.viewmodel.koinViewModel
 import org.koin.core.parameter.parametersOf
 import top.yukonga.miuix.kmp.basic.Text
@@ -108,9 +113,56 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 fun InkwellNavDisplay(
     externalBook: Intent? = null,
     onExternalBookHandled: (Intent) -> Unit = {},
+    externalSourceUrl: String? = null,
+    onExternalSourceHandled: (String) -> Unit = {},
+    openReadingStats: Boolean = false,
+    onReadingStatsOpened: () -> Unit = {},
+    openPlayingBook: Boolean = false,
+    onPlayingBookOpened: () -> Unit = {},
 ) {
     val backStack = rememberNavBackStack(BookshelfRoute)
-    val nav = remember(backStack) { InkwellNavigator(backStack) }
+    val nav = remember(backStack) {
+        backStack.migrateExploreRoute()
+        InkwellNavigator(backStack)
+    }
+    if (externalSourceUrl != null) key(externalSourceUrl) {
+        var waitingForEditor by remember { mutableStateOf(false) }
+        var acknowledged by rememberSaveable { mutableStateOf(false) }
+        LaunchedEffect(backStack.lastOrNull()) {
+            waitingForEditor = !nav.openSharedSourceWhenReady()
+        }
+        if (waitingForEditor && !acknowledged) {
+            AppAlertDialog(
+                title = "收到来源链接",
+                text = "退出当前页面后，将继续预览这份来源。",
+                confirmText = "稍后导入",
+                dismissText = "忽略链接",
+                closeOnConfirm = true,
+                onConfirm = { acknowledged = true },
+                onDismissRequest = { onExternalSourceHandled(externalSourceUrl) },
+            )
+        }
+    }
+    LaunchedEffect(openReadingStats) {
+        if (openReadingStats) {
+            if (backStack.lastOrNull() != ReadingStatsRoute) nav.go(ReadingStatsRoute)
+            onReadingStatsOpened()
+        }
+    }
+    val bookRepo = koinInject<BookRepository>()
+    LaunchedEffect(openPlayingBook) {
+        if (openPlayingBook) {
+            val bookId = ReaderSpeechService.playingBookId()
+            val book = bookId?.let { bookRepo.getBook(it) }
+            if (book != null && book.inShelf && !book.deleted && !book.hidden &&
+                ReaderSpeechService.playingBookId() == book.id && backStack.lastOrNull() != ReaderRoute(book.id)
+            ) {
+                nav.openOrigin.value = TransformOrigin.Center
+                nav.go(ReaderRoute(book.id))
+            }
+            onPlayingBookOpened()
+        }
+    }
     LaunchedEffect(backStack) {
         snapshotFlow { backStack.lastOrNull() }.collect { route ->
             UsageLog.screenVisible(route.diagnosticName(), backStack.size)
@@ -254,7 +306,6 @@ fun InkwellNavDisplay(
                     onOpenBook = { id, origin -> nav.openBook(id, origin) },
                     onOpenDetail = { nav.go(BookDetailRoute(it)) },
                     onOpenSearch = { nav.go(SearchRoute()) },
-                    onOpenExplore = { nav.go(ExploreRoute) },
                     onOpenRss = { nav.go(RssTimelineRoute()) },
                     onOpenSettings = { nav.go(SettingsRoute) },
                     onOpenWebDav = { nav.go(WebDavSettingsRoute) },
@@ -281,24 +332,25 @@ fun InkwellNavDisplay(
                 val vm = koinViewModel<ReaderViewModel> { parametersOf(route.bookId) }
                 // 开合缩放时整页裁成屏幕的圆角，不然缩着的那一下是个直角矩形
                 ReaderOpenCorners {
-                    ReaderScreen(bookId = route.bookId, onExit = { nav.back() }, viewModel = vm)
+                    ReaderScreen(
+                        bookId = route.bookId,
+                        onExit = { nav.back() },
+                        onOpenTranslationModels = { nav.go(ReaderTranslationModelsRoute) },
+                        viewModel = vm,
+                    )
                 }
             }
-            entry<SearchRoute> {
-                val vm = koinViewModel<SearchViewModel>()
+            entry<ReaderTranslationModelsRoute> {
+                TranslationModelsScreen(onBack = { nav.back() })
+            }
+            entry<SearchRoute> { route ->
                 SearchScreen(
                     onBack = { nav.back() },
                     onOpenPreview = { nav.go(BookPreviewRoute.of(it)) },
-                    viewModel = vm,
-                )
-            }
-            entry<ExploreRoute> {
-                val vm = koinViewModel<ExploreViewModel>()
-                ExploreScreen(
-                    onBack = { nav.back() },
                     onOpenSourceManage = { nav.go(SourceManageRoute) },
-                    onOpenPreview = { nav.go(BookPreviewRoute.of(it)) },
-                    viewModel = vm,
+                    viewModel = koinViewModel<SearchViewModel>(),
+                    exploreViewModel = koinViewModel<ExploreViewModel>(),
+                    initiallyExplore = route.initiallyExplore,
                 )
             }
             entry<BookPreviewRoute> { route ->
@@ -321,6 +373,8 @@ fun InkwellNavDisplay(
                     onOpen = { nav.go(SourceDetailRoute(it)) },
                     onCreate = { nav.go(SourceWizardRoute) },
                     viewModel = vm,
+                    sharedSourceUrl = externalSourceUrl.takeIf { backStack.lastOrNull() == SourceManageRoute },
+                    onSharedSourceHandled = onExternalSourceHandled,
                 )
             }
             entry<SourceWizardRoute>(
@@ -359,8 +413,10 @@ fun InkwellNavDisplay(
                     onOpenReadingStats = { nav.go(ReadingStatsRoute) },
                     onOpenAppearance = { nav.go(AppearanceSettingsRoute) },
                     onOpenReading = { nav.go(ReadingSettingsRoute) },
+                    onOpenTranslationModels = { nav.go(TranslationModelsRoute) },
                     onOpenRss = { nav.go(RssSourceRoute) },
                     onOpenWebDav = { nav.go(WebDavSettingsRoute) },
+                    onOpenDriveSync = { nav.go(DriveSyncSettingsRoute) },
                     onOpenAbout = { nav.go(AboutSettingsRoute) },
                 )
             }
@@ -386,6 +442,11 @@ fun InkwellNavDisplay(
                     onOpenSources = { nav.go(SourceManageRoute) },
                     onOpenReplaceRules = { nav.go(ReplaceRuleRoute) },
                 )
+            }
+            entry<TranslationModelsRoute>(
+                metadata = ListDetailSceneStrategy.detailPane(sceneKey = NavPaneGroup.SETTINGS),
+            ) {
+                TranslationModelsScreen(onBack = { nav.back() })
             }
             entry<AboutSettingsRoute>(
                 metadata = ListDetailSceneStrategy.detailPane(sceneKey = NavPaneGroup.SETTINGS),
@@ -470,6 +531,12 @@ fun InkwellNavDisplay(
                 val vm = koinViewModel<WebDavViewModel>()
                 WebDavSettingsScreen(onBack = { nav.back() }, viewModel = vm)
             }
+            entry<DriveSyncSettingsRoute>(
+                metadata = ListDetailSceneStrategy.detailPane(sceneKey = NavPaneGroup.SETTINGS),
+            ) {
+                val vm = koinViewModel<DriveSyncViewModel>()
+                DriveSyncSettingsScreen(onBack = { nav.back() }, viewModel = vm)
+            }
             entry<FeedbackRoute>(
                 metadata = ListDetailSceneStrategy.extraPane(sceneKey = NavPaneGroup.SETTINGS),
             ) {
@@ -500,7 +567,12 @@ fun InkwellNavDisplay(
                 val receiptFlow = remember(prefs, route) { prefs.feedbackReceipt(route.issue, route.url) }
                 val savedReceipt by receiptFlow.collectAsStateWithLifecycle(initialValue = null)
                 val receipt = savedReceipt ?: FeedbackReceipt(route.issue, route.url, route.title)
-                FeedbackDiscussionScreen(receipt, koinInject<FeedbackRepository>(), onBack = { nav.back() })
+                FeedbackDiscussionScreen(
+                    receipt = receipt,
+                    repo = koinInject<FeedbackRepository>(),
+                    recorder = koinInject(),
+                    onBack = { nav.back() },
+                )
             }
             entry<DisclaimerRoute>(
                 metadata = ListDetailSceneStrategy.extraPane(sceneKey = NavPaneGroup.SETTINGS),

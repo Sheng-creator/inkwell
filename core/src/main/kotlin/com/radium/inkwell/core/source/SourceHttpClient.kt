@@ -1,21 +1,25 @@
 package com.radium.inkwell.core.source
 
+import com.radium.inkwell.core.util.awaitResponse
+import com.radium.inkwell.core.util.toHex
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
-import kotlin.coroutines.resumeWithException
 import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.Connection
+import okhttp3.EventListener
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -27,7 +31,6 @@ import java.nio.charset.Charset
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.toJavaDuration
-import com.radium.inkwell.core.util.toHex
 
 /**
  * 抓取日志出口。core 是纯 JVM，碰不到 android.util.Log，由 app 注入（见 AppModules）。
@@ -84,6 +87,8 @@ class FetchedPage(
     val detectedCharset: String,
     /** 响应头（同名多值保留）；脚本里的 `StrResponse.headers(name)` 靠它 */
     val headers: Map<String, List<String>> = emptyMap(),
+    /** HTTP 跳转链最后一次实际发出的方法；合成响应不提供此值。 */
+    val requestMethod: String? = null,
 )
 
 /**
@@ -157,6 +162,43 @@ class SourceHttpClient(
     }
 
     private val sharedSession = SessionClient(client, cookieJar)
+    private class WarmConnection(val origin: HttpUrl, val ready: CompletableDeferred<Unit> = CompletableDeferred())
+    @Volatile private var warming: WarmConnection? = null
+    private val warmupClient by lazy {
+        client.newBuilder().cookieJar(CookieJar.NO_COOKIES)
+            .followRedirects(false).retryOnConnectionFailure(false)
+            .callTimeout(4.seconds.toJavaDuration()).build()
+    }
+
+    /** 与搜索共用连接池。只向站点根路径发匿名 HEAD，不运行规则、提交搜索或接收登录 Cookie。 */
+    internal suspend fun warmSearchConnection(url: HttpUrl) {
+        if (!url.isHttps || isPrivateNetworkLiteral(url.host)) return
+        val pending = WarmConnection(url.sourceOrigin())
+        val call = warmupClient.newCall(Request.Builder().url(pending.origin).head().build())
+        call.addEventListener(object : EventListener() {
+            override fun connectionAcquired(call: Call, connection: Connection) {
+                // HTTP/2 可同时发搜索和 HEAD；HTTP/1 要等 HEAD 归还连接。
+                if (connection.protocol() == Protocol.HTTP_2) pending.ready.complete(Unit)
+            }
+        })
+        warming = pending
+        try {
+            call.awaitResponse().close()
+        } catch (_: IOException) {
+            // 搜索仍按原路径独立发起。
+        } finally {
+            warming = null
+            pending.ready.complete(Unit)
+        }
+    }
+
+    internal suspend fun awaitSearchConnection(url: String) {
+        val pending = warming ?: return
+        if (url.toHttpUrlOrNull()?.sourceOrigin() == pending.origin) {
+            // 已在握手时给它短暂的先机；失效的预连接不能拖到四秒总超时。
+            withTimeoutOrNull(1_000) { pending.ready.await() }
+        }
+    }
     private val sourceSessions = ConcurrentHashMap<String, SessionClient>()
 
     private fun clientSession(sourceId: String?): SessionClient = if (sourceId == null) sharedSession else {
@@ -244,6 +286,7 @@ class SourceHttpClient(
         followRedirects: Boolean = true,
         sourceId: String? = null,
         credentialHeaders: Set<String> = emptySet(),
+        requestBodyCharset: String? = charsetOverride,
     ): FetchedPage {
         dataUriPage(url)?.let { return it }
         val httpUrl = url.toHttpUrlOrNull() ?: throw IOException("非法 URL: $url")
@@ -254,10 +297,11 @@ class SourceHttpClient(
         var attempt = 0
         var disconnectRetried = false
         while (true) {
-            val request = buildRequest(httpUrl, method, body, headers, charsetOverride, sourceId, credentialHeaders)
+            val request = buildRequest(httpUrl, method, body, headers, requestBodyCharset, sourceId, credentialHeaders)
             val startNs = System.nanoTime()
             val response = try {
-                execute((if (followRedirects) session.client else session.noRedirect).newCall(request))
+                val http = if (followRedirects) session.client else session.noRedirect
+                http.newCall(request).awaitResponse()
             } catch (e: IOException) {
                 // 握手/发请求时被 RST（报错就是一句干巴巴的「Connection reset」）多半是瞬时的：
                 // 连接池里的旧连接被服务端单方面关了、移动网络切基站。再试一次就好，用户却得
@@ -303,6 +347,7 @@ class SourceHttpClient(
                     bodyText = String(bytes, charset),
                     detectedCharset = charset.name(),
                     headers = resp.headers.toMultimap(),
+                    requestMethod = resp.request.method,
                 )
             }
         }
@@ -325,7 +370,7 @@ class SourceHttpClient(
         val request = buildRequest(httpUrl, "GET", null, headers, null, sourceId, credentialHeaders)
         val startNs = System.nanoTime()
         val response = try {
-            execute(clientSession(sourceId).client.newCall(request))
+            clientSession(sourceId).client.newCall(request).awaitResponse()
         } catch (e: IOException) {
             logger.log(true, "GET $url（图片）请求失败（${elapsedMs(startNs)}ms）: ${e.describe()}", e)
             throw e
@@ -341,31 +386,6 @@ class SourceHttpClient(
 
     /** 服务端回了错误码（不是超时、断网）：取图时据此决定要不要带 Referer 再试一次 */
     class HttpStatusException(val code: Int, url: String, val retryAfter: String? = null) : IOException("HTTP $code: $url")
-
-    /**
-     * 发请求，**取消立刻掐掉 Call**。
-     *
-     * 从前是 `withContext(IO) { call.execute() }` 配 `Job.invokeOnCompletion { call.cancel() }`。
-     * 那个回调只在 Job **完成**时触发，而被 `execute()` 阻塞着的协程在请求回来之前完成不了 ——
-     * 外层取消（翻页、退出、换源）传不进来，Call 要跑满 45 秒 callTimeout 才放线程。
-     * 书源脚本那条路更糟：EngineJsHttp 的 runBlocking 等的就是这里，整根 IO 线程跟着陪。
-     * 改成 enqueue + [suspendCancellableCoroutine]，取消走 `invokeOnCancellation`，是 cancelling
-     * 一进入就触发的那种；同时不再为「等响应」额外占一根 IO 线程。
-     */
-    private suspend fun execute(call: Call): Response =
-        suspendCancellableCoroutine { cont ->
-            cont.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    cont.resumeWithException(e)
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    // 恢复与取消撞车时把响应关掉，别让连接泄漏在池外
-                    cont.resume(response) { _, _, _ -> response.close() }
-                }
-            })
-        }
 
     private fun elapsedMs(startNs: Long): Long = (System.nanoTime() - startNs) / 1_000_000
 

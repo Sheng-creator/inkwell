@@ -15,9 +15,12 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.json.contentOrNull
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jsoup.Jsoup
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.TimeSource
 
 /** 书源业务错误（规则未配置/规则不匹配等） */
 open class SourceException(message: String, cause: Throwable? = null) : Exception(message, cause)
@@ -56,7 +59,34 @@ data class SearchResult(
 data class SearchPage(
     val items: List<SearchResult>,
     val hasMore: Boolean,
+    val rewrittenKeyword: String? = null,
 )
+
+/** 只收集一次搜索中的耗时。尚未进入的阶段为 null。 */
+class SearchPageTiming {
+    internal enum class Stage { REQUEST_SETUP, FETCH, PARSE }
+
+    private var stage: Stage? = null
+    private var started = TimeSource.Monotonic.markNow()
+    var requestSetupMs: Long? = null
+        private set
+    var fetchMs: Long? = null
+        private set
+    var parseMs: Long? = null
+        private set
+
+    internal fun enter(next: Stage?) {
+        val elapsed = started.elapsedNow().inWholeMilliseconds
+        when (stage) {
+            Stage.REQUEST_SETUP -> requestSetupMs = elapsed
+            Stage.FETCH -> fetchMs = elapsed
+            Stage.PARSE -> parseMs = elapsed
+            null -> Unit
+        }
+        stage = next
+        started = TimeSource.Monotonic.markNow()
+    }
+}
 
 data class RemoteBookDetail(
     val title: String,
@@ -134,6 +164,7 @@ class BookSourceEngine(
 ) {
 
     private val jsHttp = com.radium.inkwell.core.source.js.EngineJsHttp(http)
+    private val publicNative = NativeBookSourceRuntime(http)
     private val evaluator = RuleEvaluator(
         scriptRuntime,
         jsHttp = jsHttp,
@@ -223,21 +254,62 @@ class BookSourceEngine(
         synchronized(recentPages) { recentPages.keys.removeAll { it.sourceId == source.id } }
     }
 
-    suspend fun search(source: BookSourceRule, keyword: String, page: Int = 1): SearchPage =
-        engineIo(source) {
-            val searchUrl = source.searchUrl?.takeIf { it.isNotBlank() }
-                ?: throw SourceException("来源「${source.name}」未配置搜索规则")
-            val rule = source.ruleSearch ?: throw SourceException("来源「${source.name}」未配置搜索规则")
-            val vars = varsOf(source, "key" to keyword, "keyword" to keyword, "page" to page.toString())
-            // 地址脚本和列表规则用同一张变量表（同 Legado 的 ruleData）：搜索地址里 java.put 的东西，
-            // 解析结果时 java.get 要拿得到。从前两边各开一张，put 进去的转头就没了
-            val js = jsContextOf(source)
-            val fetched = fetchByRequest(source, searchUrl, vars, "search", js)
-            parseListPage(
-                source, "search", fetched, vars, rule.bookList.orEmpty(), listFieldMap(rule), nextPageRule = null,
-                pageable = pageable(searchUrl), js = js,
-            )
+    private val searchConnectionWarmed = AtomicBoolean()
+
+    suspend fun warmSearchConnection(source: BookSourceRule) = withContext(Dispatchers.IO) {
+        if (source.rateLimit != null || source.search == null || searchConnectionWarmed.get()) return@withContext
+        val origin = source.loginSessionId?.let { sessionStore?.read(it, SourceSessionKey.SEARCH_ORIGIN) }
+            ?.toHttpUrlOrNull() ?: return@withContext
+        if (searchConnectionWarmed.compareAndSet(false, true)) http.warmSearchConnection(origin)
+    }
+
+    suspend fun search(
+        source: BookSourceRule,
+        keyword: String,
+        page: Int = 1,
+        timing: SearchPageTiming? = null,
+        rememberOrigin: Boolean = false,
+    ): SearchPage {
+        timing?.enter(SearchPageTiming.Stage.REQUEST_SETUP)
+        return try {
+            engineIo(source) {
+                if (source.publicNative != null) return@engineIo publicNative.search(source, keyword, page)
+                val searchUrl = source.searchUrl?.takeIf { it.isNotBlank() }
+                    ?: throw SourceException("来源「${source.name}」未配置搜索规则")
+                val rule = source.ruleSearch ?: throw SourceException("来源「${source.name}」未配置搜索规则")
+                val vars = varsOf(source, "key" to keyword, "keyword" to keyword, "page" to page.toString())
+                // 地址脚本和列表规则共用变量表，列表可以读取搜索地址里用 java.put 存下的值。
+                val js = jsContextOf(source)
+                var rewrittenKeyword: String? = null
+                val response = fetchByRequest(
+                    source, searchUrl, vars, "search", js, timing,
+                    onKey = { key -> if (key != keyword && key.isNotBlank()) rewrittenKeyword = key },
+                )
+                timing?.enter(SearchPageTiming.Stage.PARSE)
+                val result = parseListPage(
+                    source, "search", response, vars, rule.bookList.orEmpty(), listFieldMap(rule), nextPageRule = null,
+                    pageable = pageable(searchUrl), js = js, searchKeyword = rewrittenKeyword ?: keyword,
+                )
+                if (rememberOrigin && result.items.isNotEmpty()) rememberSearchOrigin(source, response.page)
+                rewrittenKeyword?.let { result.copy(rewrittenKeyword = it) } ?: result
+            }
+        } finally {
+            timing?.enter(null)
         }
+    }
+
+    private fun rememberSearchOrigin(source: BookSourceRule, page: FetchedPage) {
+        if (source.rateLimit != null) return
+        val store = sessionStore ?: return
+        val id = source.loginSessionId ?: return
+        val url = page.finalUrl.toHttpUrlOrNull()?.takeIf { it.isHttps } ?: return
+        searchConnectionWarmed.set(true)
+        try {
+            store.write(id, SourceSessionKey.SEARCH_ORIGIN, url.sourceOrigin().toString())
+        } catch (_: Exception) {
+            // 提示可丢弃。缓存写入失败时仍交付本次结果。
+        }
+    }
 
     /**
      * 按书源的 searchUrl 抓搜索结果页、不解析。「新建书源」要在结果页上认列表：认的必须是**引擎**
@@ -249,7 +321,7 @@ class BookSourceEngine(
             val searchUrl = source.searchUrl?.takeIf { it.isNotBlank() }
                 ?: throw SourceException("来源「${source.name}」未配置搜索地址")
             val vars = varsOf(source, "key" to keyword, "keyword" to keyword, "page" to page.toString())
-            fetchByRequest(source, searchUrl, vars, "search")
+            fetchByRequest(source, searchUrl, vars, "search").page
         }
 
     /**
@@ -261,20 +333,16 @@ class BookSourceEngine(
 
     suspend fun explore(source: BookSourceRule, exploreIndex: Int, page: Int = 1): SearchPage =
         engineIo(source) {
+            if (source.publicNative != null) return@engineIo publicNative.explore(source, exploreIndex, page)
             val item = source.explore.getOrNull(exploreIndex)
                 ?: throw SourceException("来源「${source.name}」发现页下标越界: $exploreIndex")
-            // Legado：发现页列表规则缺省时复用搜索规则。「缺省」看的是 bookList 空不空，不是
-            // ruleExplore 这个对象在不在 —— Legado 编辑器每次保存都写一个 `"ruleExplore":{}`，
-            // 只按对象判的话，这类书源的发现页永远是空列表。
-            val rule = source.ruleExplore?.takeUnless { it.bookList.isNullOrBlank() }
-                ?: source.ruleSearch
-                ?: source.ruleExplore
+            val rule = source.exploreRules
                 ?: throw SourceException("来源「${source.name}」未配置发现规则")
             val vars = varsOf(source, "key" to "", "keyword" to "", "page" to page.toString())
             val js = jsContextOf(source)
-            val fetched = fetchByRequest(source, item.url, vars, "explore", js)
+            val response = fetchByRequest(source, item.url, vars, "explore", js)
             parseListPage(
-                source, "explore", fetched, vars, rule.bookList.orEmpty(), listFieldMap(rule), nextPageRule = null,
+                source, "explore", response, vars, rule.bookList.orEmpty(), listFieldMap(rule), nextPageRule = null,
                 pageable = pageable(item.url), js = js,
             )
         }
@@ -302,6 +370,7 @@ class BookSourceEngine(
         variables: Map<String, String> = emptyMap(),
     ): RemoteBookDetail =
         engineIo(source) {
+            if (source.publicNative != null) return@engineIo publicNative.detail(source, bookUrl).detail
             val url = resolveUrl(source.baseUrl, bookUrl)
             // 详情页解析不出来也不判死：书名/作者在搜索结果里早就拿到了，详情页只是「有就覆盖」。
             // 真正决定这本书能不能读的是目录 —— 让下一步去报错，那才是有信息量的错误。
@@ -311,6 +380,17 @@ class BookSourceEngine(
                     title = "", author = null, coverUrl = null, intro = null, tocUrl = url, variables = variables,
                 )
         }
+
+    /** 原生详情和目录使用同一默认请求时，共用该次响应。 */
+    suspend fun getNativeDetailAndToc(
+        source: BookSourceRule,
+        bookUrl: String,
+        onDetailFetched: () -> Unit = {},
+    ): Pair<RemoteBookDetail, List<RemoteChapter>> {
+        val detail = engineIo(source) { publicNative.detail(source, bookUrl) }
+        onDetailFetched()
+        return detail.detail to engineIo(source) { publicNative.tocForDetail(source, bookUrl, detail) }
+    }
 
     private suspend fun parseDetail(
         source: BookSourceRule,
@@ -326,9 +406,20 @@ class BookSourceEngine(
             )
         }
         val fetched = fetchPage(source, url, "detail", render)
-        val js = jsContextOf(source, bookUrl = url)
+        val scriptBookUrl = if (splitUrlOptions(url)?.second?.inkwellSearch != null) fetched.finalUrl else url
+        val js = jsContextOf(source, bookUrl = scriptBookUrl)
         js.scriptVars.putAll(variables)
-        val pageCtx = pageContext(fetched, varsOf(source), js)
+        return parseDetailFields(info, url, fetched, pageContext(source, fetched, varsOf(source), js))
+    }
+
+    private fun parseDetailFields(
+        info: BookInfoRuleSet,
+        url: String,
+        fetched: FetchedPage,
+        pageCtx: EvalContext,
+        requireTitle: Boolean = false,
+    ): RemoteBookDetail? {
+        val js = pageCtx.js
         // Legado 先跑 init，再在它**选中的那块内容**上求后面的字段（setContent(getElement(init))）。
         // 常见两种写法：@put:{n,a,k} 存变量给后面 @get:{n}；`$.data` / `class.info` 切换求值内容。
         // 从前只为副作用跑一遍，后一种的 `"init":"$.data"` 配 `"name":"$.book_name"` 会全部取空，
@@ -337,6 +428,7 @@ class BookSourceEngine(
             ?.let { initContentOf(it, pageCtx) }
             ?: pageCtx
         val title = evalField("detail", "title", info.name, ctx)
+        if (requireTitle && title.isNullOrBlank()) return null
         val author = evalField("detail", "author", info.author, ctx)
         js.book.name = title.orEmpty()
         js.book.author = author.orEmpty()
@@ -360,8 +452,10 @@ class BookSourceEngine(
 
         // 缺省：详情页即目录页。书的地址带着请求选项（`,{"method":"POST",…}`）的照原样用：
         // 跳转后的 finalUrl 把选项丢了，接口源的目录变成一次不带参数的 GET（画涯爱子：详情规则是空的，目录一章都没有）
-        val tocUrl = tocRule?.let { resolveUrl(fetched.finalUrl, it) }
-            ?: url.takeIf { splitUrlOptions(it) != null }
+        val resolvedToc = tocRule?.let { resolveUrl(fetched.finalUrl, it) }
+        val urlOptions = splitUrlOptions(url)?.second
+        val tocUrl = resolvedToc?.takeUnless { urlOptions?.inkwellSearch != null && it == fetched.finalUrl }
+            ?: url.takeIf { urlOptions != null }
             ?: fetched.finalUrl
         return RemoteBookDetail(
             title = title.orEmpty(), // 可能为空 → 调用方回落到搜索结果的书名
@@ -388,6 +482,7 @@ class BookSourceEngine(
         variables: Map<String, String> = emptyMap(),
     ): List<RemoteChapter> =
         engineIo(source) {
+            if (source.publicNative != null) return@engineIo publicNative.toc(source, tocUrl, bookUrl)
             val rule = source.ruleToc ?: throw SourceException("来源「${source.name}」未配置目录规则")
             // 有书名、全都没地址的目录（见 collectToc）静态、渲染两回都是这样才用：链接是脚本填进去的站，渲染后才有地址
             var unlinked: List<RemoteChapter>? = null
@@ -411,7 +506,7 @@ class BookSourceEngine(
         // 从前只认 `-`：`+@js:…` 整条当规则求值，一个节点都没有 —— 蓝海搜书、雁北堂这一类目录全空
         val listRaw = rule.chapterList.orEmpty().trim()
         val reverse = listRaw.startsWith("-")
-        val listRule = (if (reverse) listRaw.substring(1) else listRaw).removePrefix("+")
+        val listRule = tocListExpression(listRaw)
         val collected = mutableListOf<Triple<String, String, String>>()
         // 有书名、没取到地址的目录项（地址记成那一页本身），只在整份目录一个带地址的都没有时才用，见 collectTocPage
         val urlless = mutableListOf<Triple<String, String, String>>()
@@ -504,30 +599,38 @@ class BookSourceEngine(
         onNext: (String) -> Unit,
     ) {
         val ctx = pageContext(
-            fetched, varsOf(source),
+            source, fetched, varsOf(source),
             jsContextOf(source, bookUrl = bookUrl, tocUrl = tocUrl, bookName = bookTitle, bookAuthor = bookAuthor)
                 .copy(scriptVars = tocVars),
         )
-        for (item in evalList("toc", listRule, ctx)) {
-            // 每个章节项一份变量表：@put 存的参数属于这一章，不能串到别的章节上。
-            // 但要拿目录级变量表打底，而不是一张白纸：chapterList 里 `<js>java.put('bid',…)</js>`
-            // 存下的书号，chapterUrl 的 `@get:{bid}` 要取得到，也要随章节落库给正文用。从前给的是空表，两头都断。
-            val itemCtx = item.copy(js = item.js.copy(scriptVars = java.util.concurrent.ConcurrentHashMap(tocVars)))
+        // 同一页的相对章节链接与分页链接共用重定向后的基准地址。全是绝对地址时无需解析。
+        val pageBase by lazy(LazyThreadSafetyMode.NONE) { fetched.finalUrl.toHttpUrlOrNull() }
+        val items = evalList("toc", listRule, ctx)
+        // 只存目录新增或改动的变量，书级变量已经随书保存。
+        fun encodeChapterVariables(values: Map<String, String>): String =
+            encodeVars(values.filter { (k, v) -> variables[k] != v })
+
+        // 只读项可直接沿用列表节点的上下文，变量差异在同一页只算一次。
+        val sharedVariables = if (ctx.nativeRules?.isReadOnly == true) encodeChapterVariables(tocVars) else null
+        for (item in items) {
+            val itemCtx = if (sharedVariables != null) item else {
+                // 每章从目录变量表独立起步，@put / java.put 的结果只随当前章节保存。
+                item.copy(js = item.js.copy(scriptVars = java.util.concurrent.ConcurrentHashMap(tocVars)))
+            }
             val title = evalField("toc", "title", rule.chapterName, itemCtx)
             if (title.isNullOrBlank()) continue
             val chapUrl = evalUrlField("toc", "url", rule.chapterUrl, itemCtx)
                 ?.takeIf { it.isNotBlank() }
-                ?.let { resolveUrl(fetched.finalUrl, it) }
+                ?.let { resolveUrl(it) { pageBase } }
             if (chapUrl != null && !seenChap.add(chapUrl)) continue
-            // 原样传进来、没被改过的书级变量不进章节：调用方随书存着一份，每章再存一遍只是把库撑大
-            val own = encodeVars(itemCtx.js.scriptVars.filter { (k, v) -> variables[k] != v })
+            val own = sharedVariables ?: encodeChapterVariables(itemCtx.js.scriptVars)
             if (chapUrl != null) collected += Triple(title, chapUrl, own) else urlless += Triple(title, pageUrl, own)
         }
         val nexts = rule.nextTocUrl
             ?.let { evalUrlFields("toc", "nextPage", it, ctx) }
             .orEmpty()
         for (n in nexts) {
-            val resolved = resolveUrl(fetched.finalUrl, n)
+            val resolved = resolveUrl(n) { pageBase }
             if (isFetchable(resolved)) onNext(resolved)
         }
     }
@@ -555,6 +658,9 @@ class BookSourceEngine(
         bookTitle: String = "",
         variables: Map<String, String> = emptyMap(),
     ): RemoteChapterContent = engineIo(source) {
+        if (source.publicNative != null) {
+            return@engineIo publicNative.content(source, chapterUrl, otherChapterUrls, globalPurify(source, bookTitle))
+        }
         val rule = source.ruleContent ?: throw SourceException("来源「${source.name}」未配置正文规则")
         val result = if (allowJsRender) {
             withRenderFallback(source, "content") { render ->
@@ -615,7 +721,8 @@ class BookSourceEngine(
     ): RemoteChapterContent? {
         // 净化：源级(replaceRegex) 在前、用户的通用规则在后；正则预编译。
         // 源级规则按 Legado 的容错来：一条写坏的正则退回字面替换，而不是让每一章都打不开（见 [Purifier.legado]）
-        val sourcePurifier = Purifier.legado(parseReplaceRegex(rule.replaceRegex))
+        val sourcePurifier = source.nativeRules?.contentPurifier
+            ?: Purifier.legado(parseReplaceRegex(rule.replaceRegex))
         val userPurifier = Purifier.lenient(globalPurify(source, bookTitle))
         val elements = mutableListOf<ContentElement>()
         val firstUrl = resolveUrl(source.baseUrl, chapterUrl)
@@ -653,7 +760,7 @@ class BookSourceEngine(
                 chapterTitle = chapterTitle,
                 chapterIndex = chapterIndex,
             ).copy(scriptVars = contentVars)
-            val ctx = pageContext(fetched, varsOf(source), js)
+            val ctx = pageContext(source, fetched, varsOf(source), js)
             val scriptRequests = jsHttp.requestCount()
             val html = evalField("content", "content", rule.content, ctx)
             // 章节地址本身抓不到：脚本得自己另发过请求、拿到了东西才算正文。没发请求的脚本手里只有一张空页，
@@ -758,7 +865,7 @@ class BookSourceEngine(
     private fun recentKey(source: BookSourceRule, url: String, render: Boolean): RecentPageKey? {
         if (trace != null) return null
         val opt = splitUrlOptions(url)?.second
-        if (opt != null && (opt.body != null || !(opt.method ?: "GET").equals("GET", ignoreCase = true))) return null
+        if (opt != null && (opt.inkwellSearch != null || opt.body != null || !(opt.method ?: "GET").equals("GET", ignoreCase = true))) return null
         return RecentPageKey(source.id, source.loginSessionId, render, pageKey(url))
     }
 
@@ -787,20 +894,35 @@ class BookSourceEngine(
     private fun varsOf(source: BookSourceRule, vararg extra: Pair<String, String>): Map<String, String> =
         mapOf("baseUrl" to source.baseUrl, *extra)
 
+    private class ListResponse(val page: FetchedPage, val publicRedirect: Boolean) {
+        fun detailUrl(source: BookSourceRule, search: SearchPageRef): String {
+            val final = page.finalUrl.toHttpUrlOrNull()
+            if (publicRedirect && final != null && final.username.isEmpty() && final.password.isEmpty() &&
+                final.query == null && final.fragment == null) return page.finalUrl
+            // 这条地址会进书架和备份。只保存用户的搜索输入；脚本产生的地址、头和请求体随会话重新求值。
+            val origin = source.baseUrl.toHttpUrlOrNull()?.sourceOrigin() ?: final?.sourceOrigin()
+            return (origin?.toString() ?: "https://inkwell.invalid/") + "," +
+                VARS_JSON.encodeToString(UrlOptions(inkwellSearch = search))
+        }
+    }
+
     private suspend fun fetchByRequest(
         source: BookSourceRule,
         urlTemplate: String,
         vars: Map<String, String>,
         stage: String,
         js: JsContext = jsContextOf(source),
-    ): FetchedPage {
+        timing: SearchPageTiming? = null,
+        forceRender: Boolean = false,
+        onKey: ((String) -> Unit)? = null,
+    ): ListResponse {
         // 地址里的 {{}} 同样按 Legado 语义展开（JS 表达式 / 嵌套规则），不只是变量替换
         val urlCtx = urlContext(source, vars, js)
         val keyword = vars["keyword"].orEmpty()
 
         // 地址整串可能是 JS（<js>…</js> / @js:…），脚本的返回值才是真地址；
         // 而且地址常自带 ,{method/body/charset/headers} —— 拿到最终地址后才谈得上解析。
-        val rawUrl = evaluator.evalUrlJs(urlTemplate, urlCtx) ?: urlTemplate
+        val rawUrl = evaluator.evalUrlJs(urlTemplate, urlCtx, onKey) ?: urlTemplate
 
         // 与 Legado 同序：先展开模板、再解析选项。选项块在展开前常常不是合法 JSON ——
         // `,{"method":"POST","body":{"page":{{page}}}}` 里的 {{page}} 没有引号。从前先拿 JSON 校验去找选项，
@@ -827,7 +949,13 @@ class BookSourceEngine(
         val expanded = evaluator.expandTemplate(markKeyword(urlPart), urlCtx)
             .replace(KEYWORD_MARK, encodeUrlComponent(keyword, charset))
         val url = resolveUrl(source.baseUrl, encodeNonAsciiQuery(expanded, charset))
-        return doFetch(source, stage, url, method, body, headers, charset, urlCtx, opt.webView)
+        timing?.enter(SearchPageTiming.Stage.FETCH)
+        if (stage == "search") http.awaitSearchConnection(url)
+        val page = doFetch(source, stage, url, method, body, headers, charset, urlCtx, opt.webView || forceRender)
+        // 公开的 GET 详情落地页可直接打开，常见的 GBK 搜索也无需重跑一遍。依赖请求选项的则重放。
+        val publicRedirect = page.requestMethod == "GET" && page.finalUrl != url && opt.headers.isEmpty() &&
+            !opt.webView && rawUrl == urlTemplate && source.loginSessionId == null
+        return ListResponse(page, publicRedirect)
     }
 
     private suspend fun render(source: BookSourceRule, target: String, headers: RequestHeaders): FetchedPage? {
@@ -856,6 +984,12 @@ class BookSourceEngine(
     /** 详情、目录与正文的地址也允许声明方法、请求头和 WebView。 */
     private suspend fun fetchUrl(source: BookSourceRule, url: String, stage: String, render: Boolean): FetchedPage {
         val (target, options) = splitUrlOptions(url) ?: (url to UrlOptions())
+        options.inkwellSearch?.let { search ->
+            val template = source.searchUrl?.takeIf { it.isNotBlank() } ?: throw SourceException("来源未配置搜索地址")
+            val vars = varsOf(source, "key" to search.key, "keyword" to search.key, "page" to search.page.toString())
+            // 从原入口走同一条 HTTP 跳转链，307/308 保留 POST，302/303 按客户端语义转为 GET。
+            return fetchByRequest(source, template, vars, stage, forceRender = render).page
+        }
         val method = options.method ?: "GET"
         val charset = options.charset ?: source.charset
         val vars = varsOf(source)
@@ -1014,10 +1148,11 @@ class BookSourceEngine(
      * 文档用到才解析（[EvalContext.page]）：JSON 接口的页面走 JSONPath，不必先整页 Jsoup 一遍
      */
     private fun pageContext(
+        source: BookSourceRule,
         fetched: FetchedPage,
         vars: Map<String, String>,
         js: JsContext = JsContext(),
-    ): EvalContext = EvalContext.page(fetched.bodyText, fetched.finalUrl, vars, js)
+    ): EvalContext = EvalContext.page(fetched.bodyText, fetched.finalUrl, vars, js).withNativeRules(source.nativeRules)
 
     /** 脚本上下文：书源标识 + 当前书/章节。scriptVars 每条抓取链路一份，供 java.put/get 传值 */
     /** 展开地址模板用的上下文：没有页面，只有变量与脚本桥 */
@@ -1062,16 +1197,23 @@ class BookSourceEngine(
     private fun parseListPage(
         source: BookSourceRule,
         stage: String,
-        fetched: FetchedPage,
+        response: ListResponse,
         vars: Map<String, String>,
         listRule: String,
         fields: Map<String, String>,
         nextPageRule: String?,
         pageable: Boolean = false,
         js: JsContext = jsContextOf(source),
+        searchKeyword: String? = null,
     ): SearchPage {
-        val ctx = pageContext(fetched, vars, js)
-        val items = evalList(stage, listRule, ctx).mapNotNull { node ->
+        val fetched = response.page
+        val ctx = pageContext(source, fetched, vars, js)
+        val nodes = evalList(stage, listRule, ctx)
+        if (searchKeyword != null && nodes.isEmpty()) {
+            val item = searchDetailResult(source, response, ctx, searchKeyword)
+            return SearchPage(listOfNotNull(item), hasMore = false)
+        }
+        val items = nodes.mapNotNull { node ->
             // 每条结果拷一份页面的变量表（同 Legado：每个 searchBook 拷一份 ruleData 的变量）：
             // 一条结果的规则里 put 的，不串到下一条
             val itemCtx = node.copy(
@@ -1105,6 +1247,27 @@ class BookSourceEngine(
         return SearchPage(items, hasNextRule || (pageable && items.isNotEmpty()))
     }
 
+    private fun searchDetailResult(
+        source: BookSourceRule, response: ListResponse, ctx: EvalContext, keyword: String,
+    ): SearchResult? {
+        val info = source.ruleBookInfo ?: return null
+        if (info.name.isNullOrBlank()) return null
+        val url = response.detailUrl(source, SearchPageRef(ctx.vars.getValue("key"), ctx.vars.getValue("page").toInt()))
+        ctx.js.book.bookUrl = response.page.finalUrl
+        val detail = parseDetailFields(info, url, response.page, ctx, requireTitle = true) ?: return null
+        // 有的站把未命中的查询跳到推荐书。缺少作者时，只凭通用 h1 也可能把搜索提示当成书名。
+        val query = keyword.trim().removeSurrounding("《", "》")
+        val title = detail.title.trim().removeSurrounding("《", "》")
+        val author = detail.author
+        val matches = title.equals(query, ignoreCase = true) || (!author.isNullOrBlank() &&
+            (title.contains(query, ignoreCase = true) || author.contains(query, ignoreCase = true)))
+        if (query.isEmpty() || !matches) return null
+        return SearchResult(
+            title = detail.title, author = detail.author, coverUrl = detail.coverUrl, intro = detail.intro,
+            bookUrl = url, sourceId = source.id, sourceName = source.name, variables = detail.variables,
+        )
+    }
+
     private fun evalList(
         stage: String,
         rule: String,
@@ -1112,7 +1275,7 @@ class BookSourceEngine(
         name: String = "list",
     ): List<EvalContext> =
         try {
-            val nodes = evaluator.evalToNodes(LegadoRuleAnalyzer.analyze(rule), ctx)
+            val nodes = evaluator.evalToNodes(ctx.nativeRules?.list(rule) ?: LegadoRuleAnalyzer.analyze(rule), ctx)
             trace?.onRule(RuleTrace(stage, name, rule, "${nodes.size} 个节点"))
             nodes
         } catch (e: Exception) {
@@ -1148,7 +1311,8 @@ class BookSourceEngine(
     private fun evalUrlFields(stage: String, name: String, rule: String?, ctx: EvalContext): List<String> {
         if (rule.isNullOrBlank()) return emptyList()
         return try {
-            val values = flattenUrlResults(evaluator.evalToStrings(LegadoRuleAnalyzer.analyze(rule), ctx))
+            val node = ctx.nativeRules?.field(rule) ?: LegadoRuleAnalyzer.analyze(rule)
+            val values = flattenUrlResults(evaluator.evalToStrings(node, ctx))
             trace?.onRule(RuleTrace(stage, name, rule, values.joinToString(" | ").take(200)))
             values
         } catch (e: Exception) {
@@ -1161,7 +1325,7 @@ class BookSourceEngine(
     private fun evalField(stage: String, name: String, rule: String?, ctx: EvalContext): String? {
         if (rule.isNullOrBlank()) return null
         return try {
-            val value = evaluator.evalToString(LegadoRuleAnalyzer.analyze(rule), ctx)
+            val value = evaluator.evalToString(ctx.nativeRules?.field(rule) ?: LegadoRuleAnalyzer.analyze(rule), ctx)
             trace?.onRule(RuleTrace(stage, name, rule, value?.take(200)))
             value
         } catch (e: Exception) {
@@ -1285,7 +1449,9 @@ internal fun encodeKeyInFormTemplate(body: String, charsetName: String?): String
  * 解析完把后缀接回去，留到 detail/toc/content 抓取时才由 [splitUrlOptions] 解析。从前在这里直接
  * 剥掉，于是这三级拿不到 POST/body/charset，用 JS 拼目录地址、POST 目录接口的书源全默默降级成 GET。
  */
-internal fun resolveUrl(base: String, ref: String): String {
+internal fun resolveUrl(base: String, ref: String): String = resolveUrl(ref) { base.toHttpUrlOrNull() }
+
+private inline fun resolveUrl(ref: String, base: () -> HttpUrl?): String {
     val trimmed = ref.trim()
     if (trimmed.isEmpty()) return trimmed
     val optAt = optionsIndex(trimmed)
@@ -1294,7 +1460,7 @@ internal fun resolveUrl(base: String, ref: String): String {
     val resolved = when {
         bare.isEmpty() -> bare
         bare.startsWith("http://") || bare.startsWith("https://") -> bare
-        else -> base.toHttpUrlOrNull()?.resolve(bare)?.toString() ?: bare
+        else -> base()?.resolve(bare)?.toString() ?: bare
     }
     return resolved + suffix
 }
@@ -1336,6 +1502,7 @@ internal fun pageKey(url: String): String {
 }
 
 /** Legado 的地址选项后缀：`url,{"method":"POST","body":"…"}`（常用单引号） */
+@kotlinx.serialization.Serializable
 internal data class UrlOptions(
     val method: String? = null,
     val body: String? = null,
@@ -1346,7 +1513,11 @@ internal data class UrlOptions(
      * 结果是页面加载后再由脚本拉回来的站（七猫的网页版搜索），静态抓到的只是一个空壳。
      */
     val webView: Boolean = false,
+    val inkwellSearch: SearchPageRef? = null,
 )
+
+@kotlinx.serialization.Serializable
+internal data class SearchPageRef(val key: String, val page: Int)
 
 /**
  * 找到地址里真正开启 `,{…}` 选项块的下标，找不到返回 -1。
@@ -1441,6 +1612,9 @@ private fun parseUrlOptions(text: String): UrlOptions? {
         else -> b.toString()
     }
     return UrlOptions(
+        inkwellSearch = obj["inkwellSearch"]?.let {
+            runCatching { kotlinx.serialization.json.Json.decodeFromJsonElement(SearchPageRef.serializer(), it) }.getOrNull()
+        },
         method = str("method")?.uppercase(),
         body = body,
         charset = str("charset"),

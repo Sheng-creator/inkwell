@@ -3,11 +3,14 @@ package com.radium.inkwell.data.repo
 import androidx.room3.withWriteTransaction
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import com.radium.inkwell.core.source.BookSourceRule
 import com.radium.inkwell.core.source.BookSourceTypes
+import com.radium.inkwell.core.source.NATIVE_SOURCE_ID_PREFIX
+import com.radium.inkwell.core.source.PortableSourceImport
 import com.radium.inkwell.data.db.InkwellDb
 import com.radium.inkwell.data.db.dao.BookSourceDao
 import com.radium.inkwell.data.db.dao.BookSourceHitDao
@@ -44,6 +47,7 @@ class BookSourceRepository(
 
         /** 同站已有书源时，新建的那个 id 后面加这个（见 [addCreated]） */
         private const val CREATED_SUFFIX = "#自建"
+        private val NATIVE_READING_FIELDS = listOf("baseUrl", "headers", "userAgent", "legacyUserAgent", "detail", "toc", "content")
     }
 
     /** 列表用投影，不含规则 JSON —— 见 [BookSourceListItem] */
@@ -56,6 +60,7 @@ class BookSourceRepository(
         val skipped: List<String>,
         /** 入库阶段失败的书源原因（正常应为空） */
         val failed: List<String> = emptyList(),
+        val converted: Int = 0,
     ) {
         val imported: Int get() = added + updated
 
@@ -68,6 +73,7 @@ class BookSourceRepository(
                     updated > 0 -> append("更新 $updated 个已有来源")
                     else -> append("没有可用来源")
                 }
+                if (converted > 0) append("；${converted} 个已转为原生 V1")
                 if (failed.isNotEmpty()) append("；${failed.size} 个入库失败")
                 if (skipped.isNotEmpty()) {
                     append("；跳过 ${skipped.size} 个")
@@ -86,27 +92,12 @@ class BookSourceRepository(
 
     class ImportPreview internal constructor(
         internal val rules: List<BookSourceRule>,
+        internal val portable: Map<String, BookSourceRule>,
         val added: Int,
         val updated: Int,
         val skipped: List<String>,
     ) {
-        val count get() = rules.size
-    }
-
-    /**
-     * 导入书源 JSON（Legado 原生格式，数组或单对象）。只收小说源（[BookSourceTypes.TEXT]）；
-     * 音频/漫画/文件/视频源按类型过滤并计入 skipped。规则原文原样入库，运行期由引擎直接求值。
-     */
-    suspend fun importJson(text: String): Result<ImportReport> = withContext(Dispatchers.Default) {
-        try {
-            val (rules, skipped) = parseImport(text)
-            Result.success(upsertRules(rules, skipped))
-        } catch (e: CancellationException) {
-            // 导入要写库（挂起）：用户离开页面是取消，别包成「导入失败」吞掉
-            throw e
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
+        val count get() = added + updated
     }
 
     /**
@@ -114,16 +105,28 @@ class BookSourceRepository(
      * 乃至 ANR —— 调用方是 viewModelScope（Main.immediate），所以入口自己切到 Default。
      */
     suspend fun previewImport(text: String): ImportPreview = withContext(Dispatchers.Default) {
-        val (rules, skipped) = parseImport(text)
-        val unique = rules.associateBy { it.id }.values.toList()
+        val (rules, skipped, portable) = parseImport(text)
+        val conflicts = mutableListOf<String>()
+        val unique = rules.groupBy { it.id }.values.mapNotNull { candidates ->
+            if (candidates.first().nativeRevision == null) return@mapNotNull candidates.last()
+            val latest = candidates.maxOf { checkNotNull(it.nativeRevision) }
+            val newest = candidates.filter { it.nativeRevision == latest }
+            if (newest.map { json.parseToJsonElement(it.toJson()) }.distinct().size == 1) newest.first()
+            else {
+                conflicts += "${newest.first().name}: 同一修订包含不同规则"
+                null
+            }
+        }
         val activeIds = dao.getAllIds().toHashSet()
-        val updates = unique.count { it.id in activeIds }
-        val duplicates = rules.size - unique.size
+        val selected = selectImports(unique, portable)
+        val updates = selected.count { it.id in activeIds }
+        val duplicates = (rules.size - unique.size - conflicts.size).coerceAtLeast(0)
         ImportPreview(
             rules = unique,
-            added = unique.size - updates,
+            portable = portable,
+            added = selected.size - updates,
             updated = updates,
-            skipped = if (duplicates == 0) skipped else skipped + List(duplicates) { "重复来源地址" },
+            skipped = skipped + conflicts + List(duplicates) { "重复来源地址" },
         )
     }
 
@@ -131,12 +134,33 @@ class BookSourceRepository(
     suspend fun confirmImport(preview: ImportPreview, group: String?): ImportReport =
         withContext(Dispatchers.Default) {
             val write: suspend () -> ImportReport = {
-                upsertRules(preview.rules, preview.skipped, preserveGroups = true, newGroup = group?.trim())
+                val selected = selectImports(preview.rules, preview.portable)
+                val originalIds = preview.rules.mapTo(hashSetOf()) { it.id }
+                val converted = selected.mapNotNullTo(hashSetOf()) { it.id.takeUnless(originalIds::contains) }
+                upsertRules(selected, preview.skipped, newGroup = group?.trim(), converted = converted)
             }
             db?.withWriteTransaction { write() } ?: write()
         }
 
-    private fun parseImport(text: String): Pair<List<BookSourceRule>, List<String>> {
+    private suspend fun selectImports(
+        rules: List<BookSourceRule>,
+        portable: Map<String, BookSourceRule>,
+    ): List<BookSourceRule> {
+        if (portable.isEmpty()) return rules
+        val protectedIds = dao.getAllIdsIncludingDeleted().toHashSet()
+        protectedIds.addAll(db?.bookDao()?.referencedSourceIds().orEmpty())
+        val explicitIds = rules.mapTo(hashSetOf()) { it.id }
+        return rules.mapNotNull { rule ->
+            val candidate = portable[rule.id]
+            when {
+                candidate == null || rule.id in protectedIds -> rule
+                candidate.id in explicitIds -> null
+                else -> candidate
+            }
+        }
+    }
+
+    private fun parseImport(text: String): Triple<List<BookSourceRule>, List<String>, Map<String, BookSourceRule>> {
         val root = json.parseToJsonElement(text.trim())
         val objs = when (root) {
             is JsonArray -> root.toList()
@@ -144,14 +168,20 @@ class BookSourceRepository(
         }
         val rules = ArrayList<BookSourceRule>()
         val skipped = ArrayList<String>()
+        val portable = mutableMapOf<String, BookSourceRule>()
         objs.forEach { el ->
             val obj = el as? JsonObject
             if (obj == null) {
                 skipped += "条目不是 JSON 对象"
                 return@forEach
             }
-            val name = (obj["bookSourceName"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
+            val name = ((obj["name"] ?: obj["bookSourceName"]) as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
                 ?: (obj["bookSourceUrl"] as? JsonPrimitive)?.content ?: "未命名"
+            if ("format" in obj) {
+                val parsed = runCatching { BookSourceRule.fromJson(obj.toString()) }
+                parsed.onSuccess { rules += it }.onFailure { skipped += "$name: ${it.message?.take(140)}" }
+                return@forEach
+            }
             // 先看原始字段：解析失败时也不要把漫画/听书源误当成默认文本灌进去
             val rawType = BookSourceTypes.parse(obj)
             if (!BookSourceTypes.isTextNovel(rawType)) {
@@ -159,7 +189,7 @@ class BookSourceRepository(
                 return@forEach
             }
             val rule = runCatching { BookSourceRule.fromJson(obj.toString()) }.getOrNull()
-            if (rule == null || rule.bookSourceUrl.isBlank()) {
+            if (rule == null || rule.bookSourceUrl.isBlank() || rule.id.startsWith(NATIVE_SOURCE_ID_PREFIX)) {
                 skipped += "$name: 解析失败或缺少 bookSourceUrl"
                 return@forEach
             }
@@ -169,37 +199,60 @@ class BookSourceRepository(
                 return@forEach
             }
             rules += rule
+            val candidate = PortableSourceImport.convert(obj, rule)
+            if (candidate == null) portable.remove(rule.id) else portable[rule.id] = candidate
         }
-        return rules to skipped
+        return Triple(rules, skipped, portable)
     }
 
     /**
-     * 批量入库：逐条构造 entity（失败只跳过该条），去重后单事务写入。
+     * 批量入库：逐条构造 entity（失败只跳过该条），将预览时已去重的规则或单个新建来源一起写入。
      * 单事务避免逐条写在真机上被中断只写进第一条的问题。
      */
     private suspend fun upsertRules(
         rules: List<BookSourceRule>,
         skipped: List<String> = emptyList(),
-        preserveGroups: Boolean = false,
         newGroup: String? = null,
+        converted: Set<String> = emptySet(),
     ): ImportReport {
-        // 同 id（= bookSourceUrl）保留最后一个，避免同事务重复主键
-        val deduped = rules.associateBy { it.id }.values
         // 只按本次涉及的 id 逐条读旧行，禁止 getAll()+json 撑爆 CursorWindow
-        val existingById = deduped.mapNotNull { rule ->
+        val existingById = rules.mapNotNull { rule ->
             loadEntity(rule.id)?.let { rule.id to it }
         }.toMap()
         val now = System.currentTimeMillis()
 
-        val toWrite = ArrayList<BookSourceEntity>(deduped.size)
+        val toWrite = ArrayList<BookSourceEntity>(rules.size)
+        val invalidateToc = mutableSetOf<String>()
+        val ignored = skipped.toMutableList()
         val failed = ArrayList<String>()
         var added = 0
         var updated = 0
-        deduped.forEach { rule ->
+        rules.forEach { rule ->
             try {
                 val existing = existingById[rule.id]
                 val live = existing?.takeIf { !it.deleted }
                 val ruleJson = rule.toJson()
+                val incomingRevision = rule.nativeRevision
+                val previousRevision = existing?.let { decode(it)?.nativeRevision }
+                if (existing != null && incomingRevision != null && previousRevision != null) {
+                    if (incomingRevision < previousRevision) {
+                        ignored += "${rule.name}: 已有更新修订"
+                        return@forEach
+                    }
+                    if (incomingRevision == previousRevision) {
+                        val same = json.parseToJsonElement(ruleJson) == json.parseToJsonElement(existing.json)
+                        if (!same || live != null) {
+                            ignored += "${rule.name}: " + if (same) "同一修订已存在" else "同一修订包含不同规则"
+                            return@forEach
+                        }
+                    }
+                }
+                val readingChanged = if (existing != null && incomingRevision != null && previousRevision != null &&
+                    incomingRevision > previousRevision) {
+                    val before = json.parseToJsonElement(existing.json) as JsonObject
+                    val after = json.parseToJsonElement(ruleJson) as JsonObject
+                    NATIVE_READING_FIELDS.any { before[it] != after[it] }
+                } else false
                 // 规则没变才留着旧的校验结论；规则一变，上一版的"可用"就不能给新规则背书了
                 val keepCheck = existing?.takeIf { it.json == ruleJson }
                 toWrite += BookSourceEntity(
@@ -216,9 +269,8 @@ class BookSourceRepository(
                     updatedAt = existing
                         ?.takeIf { !it.deleted && it.json == ruleJson && it.name == rule.name }
                         ?.updatedAt
-                        ?: now,
-                    groupName = if (preserveGroups) live?.groupName ?: newGroup ?: rule.group
-                    else importedGroup(existing, rule),
+                        ?: if (incomingRevision != null && existing != null) maxOf(now, existing.updatedAt + 1) else now,
+                    groupName = live?.groupName ?: newGroup ?: rule.group,
                     checkStatus = keepCheck?.checkStatus ?: CheckStatus.UNCHECKED,
                     checkMessage = keepCheck?.checkMessage.orEmpty(),
                     respondTime = keepCheck?.respondTime ?: -1,
@@ -229,13 +281,19 @@ class BookSourceRepository(
                     searchAt = keepCheck?.searchAt ?: 0,
                     searchRetryAt = keepCheck?.searchRetryAt ?: 0,
                 )
-                if (existing == null || (preserveGroups && live == null)) added++ else updated++
+                if (readingChanged) invalidateToc += rule.id
+                if (live == null) added++ else updated++
             } catch (e: Exception) {
                 failed += "${rule.name}: ${e.message?.take(60)}"
             }
         }
-        if (toWrite.isNotEmpty()) dao.upsertAll(toWrite)
-        return ImportReport(added, updated, skipped, failed)
+        if (toWrite.isNotEmpty()) {
+            dao.upsertAll(toWrite)
+            db?.bookDao()?.let { books ->
+                invalidateToc.forEach { books.invalidateTocForSource(it) }
+            }
+        }
+        return ImportReport(added, updated, ignored, failed, toWrite.count { it.id in converted })
     }
 
     suspend fun setEnabled(id: String, enabled: Boolean) = dao.setEnabled(id, enabled, System.currentTimeMillis())
@@ -248,6 +306,11 @@ class BookSourceRepository(
      * 会剥掉 `#` 之后的部分，请求地址不受影响。墓碑（已删除的旧行）不算占用，直接复用。
      */
     suspend fun addCreated(rule: BookSourceRule): BookSourceRule {
+        if (rule.nativeRevision != null) {
+            val report = upsertRules(listOf(rule))
+            check(report.added == 1) { "原生来源保存失败" }
+            return rule
+        }
         val site = rule.bookSourceUrl.substringBefore('#')
         var candidate = rule
         var n = 1
@@ -266,8 +329,9 @@ class BookSourceRepository(
     suspend fun findByHost(url: String): List<BookSourceRule> = withContext(Dispatchers.Default) {
         val host = url.toHttpUrlOrNull()?.host ?: return@withContext emptyList()
         dao.getAllIds()
-            .filter { id -> id.substringBefore('#').toHttpUrlOrNull()?.host == host }
+            .filter { id -> id.startsWith(NATIVE_SOURCE_ID_PREFIX) || id.substringBefore('#').toHttpUrlOrNull()?.host == host }
             .mapNotNull { getRule(it) }
+            .filter { it.baseUrl.toHttpUrlOrNull()?.host == host }
     }
 
     suspend fun delete(id: String) {
@@ -289,7 +353,17 @@ class BookSourceRepository(
         if (ids.isNotEmpty()) dao.setEnabledForIds(ids.toList(), enabled, System.currentTimeMillis())
     }
 
-    suspend fun getRule(id: String): BookSourceRule? = loadEntity(id)?.let { decode(it) }
+    suspend fun getRule(id: String): BookSourceRule? = loadEntity(id)?.let { entity ->
+        withContext(Dispatchers.Default) { decode(entity) }
+    }
+
+    /** 升级后的进程启动即检查现有记录。逐条读，不在同一个游标中加载整库 JSON。 */
+    suspend fun prepareExistingNativeRules() = withContext(Dispatchers.Default) {
+        for (id in dao.getAllIds()) {
+            loadEntity(id)?.let { decode(it) }
+            yield()
+        }
+    }
 
     /**
      * 现存来源的登录会话标识（规则里写了登录的才有）：SourceLoginSessions.prune 拿它认出没人用的会话。
@@ -317,14 +391,21 @@ class BookSourceRepository(
     }
     private val decoded = ConcurrentHashMap<String, Decoded>()
 
-    /** 能不能搜索，书源管理的「仅发现」「无搜索」标签与「仅发现页」筛选用。只是个枚举，强引用常驻，不怕 GC 收走后整表重解 */
-    private val searchless = ConcurrentHashMap<String, Pair<Long, SearchKind>>()
+    // 这里只保留轻量的标签和筛选信息。规则被 GC 回收后，来源管理仍能复用结果。
+    private val ruleInfo = ConcurrentHashMap<String, SourceRuleInfo>()
 
-    private enum class SearchKind { SEARCHABLE, EXPLORE_ONLY, URL_ONLY }
+    internal enum class SearchKind { SEARCHABLE, EXPLORE_ONLY, URL_ONLY }
+
+    internal data class SourceRuleInfo(
+        val updatedAt: Long,
+        val searchKind: SearchKind,
+        val usesNativeRules: Boolean,
+    )
 
     private fun decode(entity: BookSourceEntity): BookSourceRule? {
         decoded[entity.id]?.takeIf { it.updatedAt == entity.updatedAt }?.ref?.get()?.let { return it }
-        val rule = runCatching { json.decodeFromString<BookSourceRule>(entity.json) }.getOrNull() ?: return null
+        val rule = runCatching { BookSourceRule.fromJson(entity.json) }.getOrNull() ?: return null
+        rule.prepareNativeRules()
         decoded[entity.id] = Decoded(entity.updatedAt, rule)
         return rule
     }
@@ -349,47 +430,39 @@ class BookSourceRepository(
     private fun forget(ids: Collection<String>) {
         for (id in ids) {
             decoded.remove(id)
-            searchless.remove(id)
+            ruleInfo.remove(id)
         }
     }
 
     /**
-     * 没有搜索规则的书源，分两种：[exploreOnly] 有发现页（「仅发现」），[urlOnly] 连发现页也没有、只能按网址加书
-     * （「新建书源」没设置搜索的，「无搜索」）。后者不能标成仅发现 —— 用户会去发现页里找它。
+     * 来源管理一次读取搜索能力与实际使用的规则。只有新来源或 updatedAt 变化的记录需要重新取规则。
      */
-    data class SearchlessIds(
-        val exploreOnly: Set<String> = emptySet(),
-        val urlOnly: Set<String> = emptySet(),
-    )
-
-    /**
-     * [items] 是 (id, updatedAt)。书源管理每当书源集合或 updatedAt 变了就重算一遍；只有 updatedAt 变了的那几条
-     * 要重新取规则 —— 从前拨一下开关（会动 updatedAt）就把几千份规则整表重解。
-     */
-    suspend fun searchlessIds(items: List<Pair<String, Long>>): SearchlessIds = withContext(Dispatchers.Default) {
-        val kinds = inLanes(items) { (id, at) ->
-            id to (
-                searchless[id]?.takeIf { it.first == at }?.second
-                    ?: ruleAt(id, at)?.let { rule ->
-                        when {
+    internal suspend fun ruleInfoFor(items: List<Pair<String, Long>>): Map<String, SourceRuleInfo> =
+        withContext(Dispatchers.Default) {
+            inLanes(items) { (id, updatedAt) ->
+                val info = ruleInfo[id]?.takeIf { it.updatedAt == updatedAt }
+                    ?: ruleAt(id, updatedAt)?.let { rule ->
+                        val searchKind = when {
                             rule.search != null -> SearchKind.SEARCHABLE
                             rule.explore.isNotEmpty() -> SearchKind.EXPLORE_ONLY
                             else -> SearchKind.URL_ONLY
-                        }.also { searchless[id] = at to it }
+                        }
+                        SourceRuleInfo(updatedAt, searchKind, rule.usesNativeRules).also { ruleInfo[id] = it }
                     }
-                )
+                info?.let { id to it }
+            }.filterNotNull().toMap()
         }
-        SearchlessIds(
-            exploreOnly = kinds.mapNotNullTo(HashSet()) { (id, k) -> id.takeIf { k == SearchKind.EXPLORE_ONLY } },
-            urlOnly = kinds.mapNotNullTo(HashSet()) { (id, k) -> id.takeIf { k == SearchKind.URL_ONLY } },
-        )
-    }
 
     suspend fun getEntity(id: String): BookSourceEntity? = loadEntity(id)
 
     /** 逐条解码几百份规则 JSON：搜索/发现/预览一进页面就调，别在主线程上做 */
     suspend fun getEnabledRules(): List<BookSourceRule> = withContext(Dispatchers.Default) {
         inLanes(dao.getEnabledMeta()) { ruleAt(it.id, it.updatedAt) }.filterNotNull()
+    }
+
+    suspend fun singleEnabledForSearchWarmup(): BookSourceRule? = withContext(Dispatchers.Default) {
+        dao.getEnabledMeta().singleOrNull()?.takeIf { it.searchRetryAt <= System.currentTimeMillis() }
+            ?.let { ruleAt(it.id, it.updatedAt) }
     }
 
     /**
@@ -445,10 +518,42 @@ class BookSourceRepository(
     }
 
     fun parseRule(text: String): Result<BookSourceRule> =
-        runCatching { json.decodeFromString(text.trim()) }
+        runCatching { BookSourceRule.fromJson(text.trim()) }
 
     fun encodeRule(rule: BookSourceRule): String =
-        json.encodeToString(BookSourceRule.serializer(), rule)
+        if (rule.nativeRevision != null) {
+            json.encodeToString(JsonObject.serializer(), nativeDefinition(rule))
+        } else json.encodeToString(BookSourceRule.serializer(), rule)
+
+    internal fun prepareNativeRepair(original: BookSourceRule, draftText: String): BookSourceRule {
+        val revision = requireNotNull(original.nativeRevision)
+        require(revision < Long.MAX_VALUE) { "来源修订号已达上限" }
+        val draft = json.parseToJsonElement(draftText) as? JsonObject ?: error("规则须为一个 JSON 对象")
+        val previous = nativeDefinition(original)
+        require(draft["id"] == previous["id"]) { "请保留当前来源的 ID" }
+        require(draft - "revision" != previous - "revision") { "规则还没有修改" }
+        return parseRule(JsonObject(draft + ("revision" to JsonPrimitive(revision + 1))).toString())
+            .getOrThrow().also { require(it.nativeRevision == revision + 1 && it.id == original.id) { "需要原生 V1 规则" } }
+    }
+
+    internal suspend fun saveNativeRepair(original: BookSourceRule, verified: BookSourceRule) =
+        withContext(Dispatchers.Default) {
+            val revision = requireNotNull(original.nativeRevision)
+            require(verified.id == original.id && verified.nativeRevision == revision + 1)
+            val before = nativeDefinition(original)
+            val write: suspend () -> Unit = {
+                val current = dao.getById(original.id)
+                check(current != null && !current.deleted && json.parseToJsonElement(current.json) == before) {
+                    "来源已更新或删除，请重新打开详情后再试"
+                }
+                val report = upsertRules(listOf(verified))
+                check(report.updated == 1) { "保存修订失败" }
+            }
+            db?.withWriteTransaction { write() } ?: write()
+        }
+
+    private fun nativeDefinition(rule: BookSourceRule): JsonObject =
+        json.decodeFromString(JsonObject.serializer(), rule.toJson())
 
     // ---- 校验结果 / 排序 / 分组 ----
 
@@ -484,20 +589,6 @@ class BookSourceRepository(
         val idSet = ids.toSet()
         val items = idSet.mapNotNull { id -> loadEntity(id)?.json }
         items.joinToString(",\n", prefix = "[\n", postfix = "\n]")
-    }
-
-    /**
-     * 重新导入时分组听谁的。
-     *
-     * 用户在书源管理里改过分组（库里的分组 ≠ 旧规则自带的分组），就保留用户的 ——
-     * 从前一律用新规则的，重导一次合集，辛苦整理的分组全回到作者写的那个。
-     * 没改过就跟着新规则走：作者在新版里调整了分组，用户理应拿到。
-     */
-    private fun importedGroup(existing: BookSourceEntity?, rule: BookSourceRule): String {
-        if (existing == null || existing.deleted) return rule.group
-        val oldRuleGroup = runCatching { BookSourceRule.fromJson(existing.json).group }.getOrNull()
-            ?: return existing.groupName
-        return if (existing.groupName == oldRuleGroup) rule.group else existing.groupName
     }
 
     private suspend fun loadEntity(id: String): BookSourceEntity? =

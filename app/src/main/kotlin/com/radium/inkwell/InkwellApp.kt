@@ -11,6 +11,8 @@ import com.radium.inkwell.data.repo.BookSourceRepository
 import com.radium.inkwell.data.repo.RssFeedRepository
 import com.radium.inkwell.data.repo.RssRepository
 import com.radium.inkwell.data.repo.WebDavRepository
+import com.radium.inkwell.data.prefs.DrivePrefs
+import com.radium.inkwell.data.repo.DriveSyncRepository
 import com.radium.inkwell.di.appModule
 import com.radium.inkwell.util.RunLogRecorder
 import com.radium.inkwell.util.UsageLog
@@ -68,6 +70,8 @@ class InkwellApp : Application(), SingletonImageLoader.Factory {
         // 在库里，比偏好晚到，提前拉起来，免得按钮在首帧之后才冒出来、把旁边的按钮挤一下。
         // 放后台：构造它要连带建网络客户端，别占 onCreate 的主线程
         appScope.launch { runCatching { koin.get<RssRepository>() } }
+        appScope.launch { koin.get<BookRepository>().migrateSeriesManifests() }
+        appScope.launch { koin.get<BookSourceRepository>().prepareExistingNativeRules() }
 
         // 开发者模式下的运行日志：开关跟着偏好走，设置页拨开关、关开发者模式都在这里生效。
         // 放得靠前 —— 越早起 logcat，越不用担心启动那段被系统缓冲区挤掉
@@ -98,6 +102,7 @@ class InkwellApp : Application(), SingletonImageLoader.Factory {
             // 用户先点开书，读到的是旧进度，随后存下的「更新」的进度反而把对面盖掉。
             // 两边都没动时这一趟只是一次 HEAD（见 WebDavRepository.syncLocked），不怎么和首帧抢
             autoSync(koin)
+            autoSyncDrive(koin)
         }
 
         // 正文缓存的全书架清理：进书时只清那一本，不再打开的书没人管（见 BookRepository.sweepContentCache）。
@@ -129,7 +134,10 @@ class InkwellApp : Application(), SingletonImageLoader.Factory {
 
                 override fun onStop(owner: LifecycleOwner) {
                     UsageLog.event("app.background")
-                    appScope.launch { autoSync(koin) }
+                    appScope.launch {
+                        autoSync(koin)
+                        autoSyncDrive(koin)
+                    }
                 }
             }
         )
@@ -179,6 +187,20 @@ class InkwellApp : Application(), SingletonImageLoader.Factory {
             if (!config.isConfigured || !config.autoSync) return
             if (System.currentTimeMillis() - config.lastSyncAt < MIN_SYNC_INTERVAL_MS) return
             koin.get<WebDavRepository>().sync(auto = true)
+        }
+    }
+
+    /**
+     * Google Drive 的静默同步，与 [autoSync] 同规矩：登录了、开关开着、离上次超过最小间隔才跑。
+     * 授权过期需要用户去设置页重新登录时，DriveSyncRepository 内部就静默跳过了，这里不额外处理。
+     */
+    private suspend fun autoSyncDrive(koin: org.koin.core.Koin) {
+        runCatching {
+            val prefs = koin.get<DrivePrefs>()
+            val config = prefs.config.first()
+            if (!config.isConnected || !config.autoSync) return
+            if (System.currentTimeMillis() - config.lastSyncAt < MIN_SYNC_INTERVAL_MS) return
+            koin.get<DriveSyncRepository>().sync(auto = true)
         }
     }
 
