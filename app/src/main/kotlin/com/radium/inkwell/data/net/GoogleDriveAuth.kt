@@ -21,7 +21,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Google 授权（Authorization API）：只申请 drive.file 一个范围，拿访问令牌给 DriveClient 用。
+ * Google 授权（Authorization API）：申请 drive.file + drive.appdata 两个范围，拿访问令牌给 DriveClient 用。
+ * appDataFolder 只认 drive.appdata（或完整 drive）：只给 drive.file 时查这个空间会回
+ * 403 insufficientScopes —— 2026-12-04 真机实测的教训，两个范围缺一不可。
  *
  * 令牌只在内存里缓存（约一小时有效，缓存取得早 10 分钟作废），不落盘：
  * 进程重启后第一次同步重新 authorize，已同意过的账号静默返回新令牌，用户无感。
@@ -50,7 +52,7 @@ class GoogleDriveAuth(private val context: Context) {
     private fun client() = Identity.getAuthorizationClient(context)
 
     private fun request(): AuthorizationRequest =
-        AuthorizationRequest.builder().setRequestedScopes(listOf(SCOPE)).build()
+        AuthorizationRequest.builder().setRequestedScopes(SCOPES).build()
 
     /**
      * DriveClient 的令牌来源。[forceRefresh] = 上一份令牌被服务端拒了（401）：
@@ -105,7 +107,7 @@ class GoogleDriveAuth(private val context: Context) {
     }
 
     /**
-     * 退出登录：撤销本应用对该账号 drive.file 的授权（下次登录要重新同意），并清本机令牌缓存。
+     * 退出登录：撤销本应用对该账号的授权（下次登录要重新同意），并清本机令牌缓存。
      * 撤销失败不拦退出 —— 本机记录由 DrivePrefs.clearAccount 清，授权用户也能在 Google 账号页里撤。
      */
     suspend fun signOut(email: String) {
@@ -117,7 +119,7 @@ class GoogleDriveAuth(private val context: Context) {
                     client().revokeAccess(
                         RevokeAccessRequest.builder()
                             .setAccount(Account(email, "com.google"))
-                            .setScopes(listOf(SCOPE))
+                            .setScopes(SCOPES)
                             .build()
                     )
                 )
@@ -155,8 +157,11 @@ class GoogleDriveAuth(private val context: Context) {
     }
 
     private companion object {
-        /** 只申请这一个范围：本应用在 Drive 里创建的文件（含 appDataFolder），碰不到用户的其他文件 */
-        val SCOPE = Scope("https://www.googleapis.com/auth/drive.file")
+        /** drive.file 管本应用创建的文件，drive.appdata 是 appDataFolder 的门票；都碰不到用户的其他文件 */
+        val SCOPES = listOf(
+            Scope("https://www.googleapis.com/auth/drive.file"),
+            Scope("https://www.googleapis.com/auth/drive.appdata"),
+        )
         /** 令牌名义有效约一小时，缓存只用到 50 分钟，剩下的量留给慢网与时钟偏差 */
         const val TOKEN_TTL_MS = 50 * 60 * 1000L
     }
