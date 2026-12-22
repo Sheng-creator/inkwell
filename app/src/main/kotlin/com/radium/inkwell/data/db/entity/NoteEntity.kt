@@ -11,7 +11,7 @@ import androidx.room3.PrimaryKey
  * [excerpt] 是落库那一刻选中的原文：正文日后被净化规则、换源改动时，列表里仍认得出这条笔记
  * 挂在哪句话上（锚点偏移对不上了也不至于两眼一抹黑）。
  *
- * [deletedAt] 是软删除墓碑（删除时刻，null = 未删），理由同 [BookmarkEntity.deletedAt]：
+ * [deletedAt] 是软删除墓碑（删除时刻，null = 未删），理由同 [SyncBookmarkEntity.deletedAt]：
  * 为将来的多端同步 LWW 预留。
  */
 @Entity(

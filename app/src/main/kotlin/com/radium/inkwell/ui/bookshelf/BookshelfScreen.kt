@@ -18,6 +18,7 @@ import com.radium.inkwell.ui.components.AppScaffold
 import com.radium.inkwell.ui.components.groupPosition
 import com.radium.inkwell.ui.components.groupedCardItem
 import com.radium.inkwell.ui.components.horizontalOnly
+import com.radium.inkwell.ui.components.onFloatingToolbarHeightChanged
 import com.radium.inkwell.ui.components.pageScroll
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
@@ -25,17 +26,13 @@ import androidx.activity.compose.ReportDrawnWhen
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.RssFeed
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.Dp
 import com.radium.inkwell.ui.components.FloatingGlassBar
-import com.radium.inkwell.ui.theme.AppThemes
 import top.yukonga.miuix.kmp.basic.VerticalDivider
 import top.yukonga.miuix.kmp.squircle.squircleClip
 import androidx.compose.foundation.layout.Box
@@ -70,15 +67,17 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import com.radium.inkwell.ui.components.AppAlertDialog
 import com.radium.inkwell.ui.components.ChipRow
-import com.radium.inkwell.ui.components.CompactTextField
+import com.radium.inkwell.data.db.entity.ShelfGroups
 import com.radium.inkwell.ui.components.ContentListDefaults
 import com.radium.inkwell.ui.components.ContentListItem
 import com.radium.inkwell.ui.components.animationsEnabled
@@ -91,15 +90,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalWindowInfo
-import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import coil3.compose.AsyncImagePainter
+import com.radium.inkwell.ui.nav.BookLaunchSource
+import com.radium.inkwell.ui.nav.CoverAnchor
+import com.radium.inkwell.ui.nav.SharedViewReaderBridge
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
 import com.radium.inkwell.util.BiometricAuth
@@ -122,6 +124,7 @@ import com.radium.inkwell.ui.components.BookCover
 import com.radium.inkwell.ui.components.AppLoadingIndicator
 import com.radium.inkwell.ui.components.EmptyState
 import com.radium.inkwell.ui.components.CollectMessages
+import com.radium.inkwell.ui.reader.ReaderSpeechService
 import com.radium.inkwell.ui.theme.AppShapes
 import com.radium.inkwell.ui.theme.AppTheme
 import top.yukonga.miuix.kmp.basic.Badge
@@ -150,27 +153,11 @@ import com.radium.inkwell.ui.components.sinkOnPress
 private const val CONTINUE_READING_KEY = "continue-reading"
 private const val DUPLICATE_HINT_KEY = "duplicate-hint"
 
-internal class CoverAnchor {
-    var coordinates: LayoutCoordinates? = null
-
-    fun boundsInWindow(): Rect? = coordinates?.takeIf { it.isAttached }?.boundsInWindow()
-}
-
-private fun originOf(bounds: Rect?, window: IntSize): TransformOrigin {
-    if (bounds == null || window.width <= 0 || window.height <= 0) return TransformOrigin.Center
-    return TransformOrigin(
-        (bounds.center.x / window.width).coerceIn(0f, 1f),
-        (bounds.center.y / window.height).coerceIn(0f, 1f),
-    )
-}
-
 @Composable
 fun BookshelfScreen(
-    onOpenBook: (String, TransformOrigin) -> Unit,
+    onOpenBook: (String, BookLaunchSource) -> Unit,
     onOpenDetail: (String) -> Unit,
     onOpenSearch: () -> Unit,
-    /** 顶栏的「订阅」：进订阅源列表（同「设置 → 订阅源」） */
-    onOpenRss: () -> Unit,
     onOpenSettings: () -> Unit,
     /** 欢迎页的「从 WebDAV 恢复」与「用户协议」 */
     onOpenWebDav: () -> Unit,
@@ -181,8 +168,12 @@ fun BookshelfScreen(
      */
     onHiddenCollapsed: (hiddenIds: Set<String>) -> Unit,
     viewModel: BookshelfViewModel,
-    /** 返回栈里还有没有阅读页。从这里开的书，读完退回来、退出动画播完，书架才放开冻住的顺序 */
+    /** 返回栈里还有没有单 Activity 阅读页。从这里开的书，读完退回来、退出动画播完，书架才放开冻住的顺序 */
     readerOpen: Boolean = false,
+    /** 是否正有 SharedView Kit 独立阅读窗口打开或播放返回动画；其返回回调已精准对齐动画结束。 */
+    sharedViewReaderOpen: Boolean = false,
+    /** 这次书架是侧滑返回时新建的预览页。 */
+    openedForPreview: Boolean = false,
 ) {
     val openedAt = remember { SystemClock.elapsedRealtime() }
     val snapshot by viewModel.content.collectAsStateWithLifecycle()
@@ -210,51 +201,67 @@ fun BookshelfScreen(
             "duration_ms" to SystemClock.elapsedRealtime() - openedAt,
         )
     }
-    // 阅读页退干净了再放开顺序（见 BookshelfViewModel.frozenOrder）：退出动画是缩回这本书原来的位置，
-    // 放早了它已经跑到第一格。返回栈在转场**开始**时就去掉了阅读页，这里得等过整段转场：
-    // 普通返回是 READER_EXIT_MS 的 tween；侧滑返回跟手 seek，松手后剩下的那段按 PREDICTIVE_BACK_MS 的
-    // 线性 tween 走完 —— 两段加起来，哪种退法都覆盖得到。晚一点放开只是书滑上去的时机晚一点，不会错。
-    // 书架一直在组合里、或回来时才重新组合，都走这里
-    LaunchedEffect(readerOpen) {
-        if (!readerOpen) {
-            delay((Motion.READER_EXIT_MS + Motion.PREDICTIVE_BACK_MS).toLong())
+    // 阅读页退干净了再放开视觉快照（见 BookshelfViewModel.frozenShelf）：退出动画是缩回这本书原来的位置，
+    // 放早了它已经跑到第一格。
+    // - 单 Activity 路径：返回栈在转场开始时就去掉了阅读页，需等过 READER_EXIT_MS + PREDICTIVE_BACK_MS；
+    // - SharedView Kit 路径：sharedViewReaderOpen 已等到 onAnimationEnd(ANIM_MODE_BACK) 且代理 View 完成交接
+    //   才变 false，可直接放开顺序，不再叠加多余停顿。
+    val anyReaderOpen = readerOpen || sharedViewReaderOpen
+    var lastOpenedViaSharedView by remember { mutableStateOf(false) }
+    LaunchedEffect(readerOpen, sharedViewReaderOpen) {
+        if (sharedViewReaderOpen) lastOpenedViaSharedView = true
+        else if (readerOpen) lastOpenedViaSharedView = false
+    }
+    LaunchedEffect(anyReaderOpen) {
+        if (!anyReaderOpen) {
+            if (!lastOpenedViaSharedView) {
+                delay((Motion.READER_EXIT_MS + Motion.PREDICTIVE_BACK_MS).toLong())
+            }
             viewModel.releaseShelfOrder()
         }
     }
-    // 换算进书展开原点用：把封面在窗口里的坐标除以窗口尺寸
+    val hiddenAnchor by SharedViewReaderBridge.hiddenAnchor.collectAsStateWithLifecycle()
+    // 换算进书展开原点与 SharedView Kit 圆角（px）用
     val windowSize = LocalWindowInfo.current.containerSize
-    val selected by viewModel.selected.collectAsStateWithLifecycle()
-    val selectionMode = selected.isNotEmpty()
-    val selectedVolumes = remember(allBooks, selected) {
-        if (selected.isEmpty()) emptyList() else allBooks.filter { it.id in selected }
+    val density = LocalDensity.current
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val coverCornerPx = with(density) { AppShapes.radiusSmall.toPx() }
+    val speechCoverCornerPx = with(density) { (Dimens.barButton / 2).toPx() }
+    val titleLines = with(density) {
+        if (fontScale > 1f || columns > ShelfColumns.DEFAULT || windowSize.width.toDp() < 360.dp) 2 else 1
     }
-    val canCreateSeries = selectedVolumes.size == selected.size &&
-        selectedVolumes.size in 2..MAX_LOCAL_SERIES_VOLUMES &&
-        selectedVolumes.all { it.isLocalOriginal() && it.localPath != null }
-    var showSeriesEditor by remember { mutableStateOf(false) }
+    val selected by viewModel.selected.collectAsStateWithLifecycle()
+    val showHidden by viewModel.showHidden.collectAsState()
+    val selectedBooks = remember(books, selected, showHidden) {
+        snapshot?.selectedBooks(selected, showHidden).orEmpty()
+    }
+    val selectionMode = selectedBooks.isNotEmpty()
+    val canCreateSeries = selectedBooks.size == selected.size &&
+        selectedBooks.size in 2..MAX_LOCAL_SERIES_VOLUMES &&
+        selectedBooks.all { it.isLocalOriginal() && it.localPath != null }
+    // 选择失效后丢弃旧弹窗，不能让下一次多选接着上一次的合订草稿或移出确认。
+    var showSeriesEditor by remember(showHidden, selected) { mutableStateOf(false) }
     val creatingSeries by viewModel.creatingSeries.collectAsStateWithLifecycle()
     if (showSeriesEditor && canCreateSeries) {
         SeriesEditorDialog(
             initialTitle = "",
-            initialVolumes = selectedVolumes.sortedBy { it.title }.map { SeriesEditorVolume(it.id, it.title) },
+            initialVolumes = selectedBooks.sortedBy { it.displayTitle }.map { SeriesEditorVolume(it.id, it.displayTitle) },
             creating = true,
             saving = creatingSeries,
             onDismiss = { showSeriesEditor = false },
             onSave = { title, ids -> viewModel.createSeries(title, ids) { showSeriesEditor = false } },
         )
     }
-    // 多选态底部操作条占掉的高度（BatchActionBar 量好报上来），垫到书架末尾
-    var batchBarHeight by remember { mutableStateOf(0.dp) }
-    // 隐藏区展开时底部那颗状态胶囊的高度，同上
-    var hiddenBarHeight by remember { mutableStateOf(0.dp) }
+    var floatingToolbarHeight by remember { mutableStateOf(0.dp) }
     // 多选态下按系统返回：先退出多选，而不是直接退出整个页面
     BackHandler(selectionMode) { viewModel.clearSelection() }
     var actionTarget by remember { mutableStateOf<BookEntity?>(null) }
-    var groupTarget by remember { mutableStateOf<BookEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<BookEntity?>(null) }
-    var showGroupAssign by remember { mutableStateOf(false) }
-    var groupInput by remember { mutableStateOf("") }
-    var confirmBatchDelete by remember { mutableStateOf(false) }
+    // 切后台也接收隐藏区的收起。即使只编辑公开书，草稿也可能勾过私密组，
+    // 两种分组面板都要在收起的同一帧退出组合，连同草稿一起丢弃。
+    var groupTarget by remember(showHidden) { mutableStateOf<BookEntity?>(null) }
+    var showGroupAssign by remember(showHidden) { mutableStateOf(false) }
+    var confirmBatchDelete by remember(showHidden, selected) { mutableStateOf(false) }
     val importing by viewModel.importing.collectAsStateWithLifecycle()
     val folderImport by viewModel.folderImport.collectAsStateWithLifecycle()
     val watchedFolders by viewModel.watchedFolders.collectAsStateWithLifecycle()
@@ -262,8 +269,6 @@ fun BookshelfScreen(
     var showWatchedFolders by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     CollectMessages(viewModel.messages, snackbar)
-    val rssEntryVisible by viewModel.rssEntryVisible.collectAsStateWithLifecycle()
-    val showHidden by viewModel.showHidden.collectAsStateWithLifecycle()
     val requireAuth by viewModel.hiddenRequireAuth.collectAsStateWithLifecycle()
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
     val duplicateHint by viewModel.duplicateHint.collectAsStateWithLifecycle()
@@ -275,12 +280,6 @@ fun BookshelfScreen(
     val activity = LocalActivity.current as? androidx.fragment.app.FragmentActivity
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    // 不能进页记一次就完：用户可能切去系统设置删掉（或重新设上）锁屏再回来。
-    // 每回到前台重查一次，点开隐藏区时还会再现查一遍（见 revealHidden）
-    var biometricAvailable by remember { mutableStateOf(BiometricAuth.isAvailable(context)) }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        biometricAvailable = BiometricAuth.isAvailable(context)
-    }
     val haptic = LocalHapticFeedback.current
     // 捏合手势的 pointerInput 不以本数为 key（换一档不该把正在捏的这一手拆掉），每次起手读最新的
     val currentColumns = rememberUpdatedState(columns)
@@ -340,13 +339,14 @@ fun BookshelfScreen(
      * 宁可放行，也不能把人关在自己的书外面。
      */
     fun revealHidden() {
-        if (!requireAuth || activity == null) {
+        // 未读到偏好时忽略本次长按，不在偏好到达后补开隐藏区或弹验证。
+        val locked = requireAuth ?: return
+        if (!locked) {
             openHidden()
             return
         }
-        // 点下去这一刻现查，别信进页时记下的那份
-        biometricAvailable = BiometricAuth.isAvailable(context)
-        if (!biometricAvailable) {
+        if (activity == null) return
+        if (!BiometricAuth.isAvailable(context)) {
             openHidden()
             viewModel.messages.emit("这台设备没有设置锁屏，已跳过验证。不需要这把锁的话，可以在下方关掉它")
             return
@@ -361,7 +361,7 @@ fun BookshelfScreen(
         }
     }
 
-    // 隐藏区收起时（✕、长按收摊、切后台自动收起），还开着的长按菜单 / 分组 / 删除弹窗若指着一本
+    // 隐藏区收起时（✕、长按收摊、切后台自动收起），还开着的长按菜单 / 删除弹窗若指着一本
     // 隐藏书，一并关掉 —— 否则切回来书架已经收好，菜单 / 弹窗上却还摊着那本隐藏书的书名。
     // 宽屏右栏的详情交给导航层（onHiddenCollapsed）。只认「开 → 收」这一下：进页时本来就是收着的，
     // 那时去动导航栈，正赶上侧滑返回的话会把栈多弹一层。
@@ -370,10 +370,6 @@ fun BookshelfScreen(
     LaunchedEffect(showHidden) {
         if (wasShowingHidden && !showHidden) {
             if (actionTarget?.hidden == true) actionTarget = null
-            if (groupTarget?.hidden == true) {
-                groupTarget = null
-                groupInput = ""
-            }
             if (deleteTarget?.hidden == true) deleteTarget = null
             // 整理面板开着时可能正摊着隐藏的书（「包含隐藏的书」）：同菜单、弹窗一起收
             showDedup = false
@@ -388,6 +384,15 @@ fun BookshelfScreen(
     val folderLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri -> uri?.let(viewModel::scanFolder) }
+
+    val migration = viewModel.migration
+    val migrationState by migration.state.collectAsStateWithLifecycle()
+    val backupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(migration::open)
+    }
+    val originalBooks = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        uri?.let(migration::folder)
+    }
 
     fun launchImport() {
         importLauncher.launch(
@@ -409,6 +414,7 @@ fun BookshelfScreen(
         onPickFiles = ::launchImport,
         onManageFolders = { showWatchedFolders = true },
         onPickFolder = { folderLauncher.launch(null) },
+        onPickBackup = { backupLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) },
     )
 
     // 指着隐藏书的菜单/弹窗，在隐藏区收起的那一帧就别画了（状态由上面的 LaunchedEffect 清，它晚一帧）
@@ -427,11 +433,18 @@ fun BookshelfScreen(
     val showWelcome = allBooks.isEmpty() && onboarded != true
     // 有书可摆：Room 第一帧到了、不是欢迎页也不是空态。隐藏区胶囊与分组筛选条只在这时出现
     val showShelf = shelfReady && !showWelcome && allBooks.isNotEmpty() && !allHidden
+    val activeSpeech by ReaderSpeechService.activeSession.collectAsStateWithLifecycle()
+    val speech = activeSpeech
+    val speechBook = remember(allBooks, speech, showHidden) {
+        // 依照整个书架判断，切分组也能控制朗读。隐藏区收起时立即移除封面和标题。
+        speech?.let { session -> allBooks.firstOrNull { it.id == session.bookId && (showHidden || !it.hidden) } }
+    }
+    val showSpeechPlayer = showShelf && speechBook != null && !selectionMode
     val polls: ReaderPollViewModel = koinViewModel()
     val invite by polls.invitation.collectAsStateWithLifecycle()
     val pollSurface = shelfReady && !showWelcome && !selectionMode && !readerOpen
     ReaderPollHost(polls, pollSurface, snackbar)
-    var toolbarWidth by remember { mutableStateOf(0) }
+    var toolbarWidth by remember { mutableIntStateOf(0) }
 
     /**
      * 钉在顶栏下面、不随书滚走的分组筛选条。放进顶栏的 bottomContent（多选栏也放，挑书时照样能切分组），
@@ -442,7 +455,7 @@ fun BookshelfScreen(
         if (showShelf) {
             Column {
                 // 只有真的分了组才显示筛选条 —— 没分组的人不该被一排"全部"占掉一行屏幕。
-                // 收敛到共享 ChipRow（与发现页/订阅页同一形态、同一首尾边距）
+                // 收敛到共享 ChipRow（与发现页同一形态、同一首尾边距）
                 if (groups.isNotEmpty()) {
                     val chipOptions = listOf("全部") + groups + listOf("未分组")
                     val selectedChip = when (group) {
@@ -483,13 +496,27 @@ fun BookshelfScreen(
      */
     val bookMenu: @Composable (BookEntity) -> Unit = { book ->
         var openDetailAfterDismiss by remember(book.id) { mutableStateOf(false) }
+        val expanded = actionTarget?.id == book.id && book.stillVisible()
+        val platformContext = coil3.compose.LocalPlatformContext.current
+        // 长按展开菜单时顺手预热封面取色，点进「书籍详情」首帧即可直接命中缓存、零取色动画重绘。
+        LaunchedEffect(expanded, book.displayCoverPath) {
+            if (expanded && book.displayCoverPath != null) {
+                com.radium.inkwell.ui.detail.prefetchCoverSeed(platformContext, book.displayCoverPath)
+            }
+        }
         AppDropdownMenu(
-            expanded = actionTarget?.id == book.id && book.stillVisible(),
+            expanded = expanded,
             onDismissRequest = { if (actionTarget?.id == book.id) actionTarget = null },
             onDismissFinished = {
                 if (openDetailAfterDismiss) {
                     openDetailAfterDismiss = false
-                    if (actionTarget == null && book.stillVisible()) onOpenDetail(book.id)
+                    if (actionTarget == null && book.stillVisible()) {
+                        // 等弹出层销毁落定后再延 1 帧进详情页，避开与 BookDetail 首帧冷组合同帧碰撞。
+                        scope.launch {
+                            androidx.compose.runtime.withFrameNanos { }
+                            if (actionTarget == null && book.stillVisible()) onOpenDetail(book.id)
+                        }
+                    }
                 }
             },
             items = buildList {
@@ -497,11 +524,8 @@ fun BookshelfScreen(
                 add(
                     AppMenuItem(
                         "设置分组",
-                        summary = book.groupName.ifBlank { "未分组" },
-                        onClick = {
-                            groupInput = book.groupName
-                            groupTarget = book
-                        },
+                        summary = ShelfGroups.names(book.groupName).joinToString("、").ifBlank { "未分组" },
+                        onClick = { groupTarget = book },
                     ),
                 )
                 // 「多选」不带说明：说明里若写「批量删除、分组或隐藏」，平时这一项就把藏书功能写在了脸上
@@ -519,7 +543,7 @@ fun BookshelfScreen(
                 add(
                     AppMenuItem(
                         "移出书架",
-                        summary = if (book.type == com.radium.inkwell.data.db.entity.BookType.NET) "保留阅读记录，可选清除章节缓存" else "保留本地文件",
+                        summary = "可选清理文件或彻底删除",
                         onClick = { deleteTarget = book },
                     ),
                 )
@@ -530,15 +554,25 @@ fun BookshelfScreen(
     // 与设置页同一套画布：页面底 surface（见 settingsPageColor），进出设置不再闪色。
     // 顶栏与画布同色（在 AppScaffold 里是同色的毛玻璃），否则滚动时顶出一道色缝
     val pageColor = settingsPageColor()
+    // 顶部第一排自带顶栏留白，先让书架排好再建立取样层。滚过的列表和底部玻璃浮条
+    // 已经有内容透在下面，必须从首帧就取样。只看恢复时的位置，后续滚动不重启录制。
+    val deferBarBlur = remember {
+        openedForPreview && shelfReady && !showWelcome && !selectionMode && !showHidden &&
+            !showSpeechPlayer && !refreshing && when (layout) {
+                BookshelfLayout.GRID -> gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset == 0
+                BookshelfLayout.LIST -> listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+            }
+    }
     AppScaffold(
         // 这两条顶栏刻意留窄栏（AppToolbar），不换 AppTopBar 的折叠大标题：一是进出多选会在两种
         // 栏之间切，高度不同就会跳；二是标题位是长按入口、副标题还要播追更进度，大标题那一行
         // 放不下这两样。下面还压着隐藏区与下拉刷新，再叠一层折叠手势也容易互相抢。
         containerColor = pageColor,
+        deferBarBlur = deferBarBlur,
         topBar = {
             if (selectionMode) {
                 SelectionToolbar(
-                    title = "已选 ${selected.size} 本",
+                    title = "已选 ${selectedBooks.size} 本",
                     containerColor = pageColor,
                     onExit = viewModel::clearSelection,
                     onSelectAll = viewModel::selectAll,
@@ -575,19 +609,12 @@ fun BookshelfScreen(
                     actions = {
                         if (pollSurface && invite.poll != null) {
                             ReaderPollToolbarButton(
-                                polls, invite, toolbarWidth, rssEntryVisible,
+                                polls, invite, toolbarWidth,
                                 progressText = if (refreshProgress.running) "更新中 ${refreshProgress.done}/${refreshProgress.total}" else null,
                             )
                         }
                         AppIconButton(onClick = onOpenSearch) {
                             Icon(AppIcons.Search, contentDescription = "搜索")
-                        }
-                        // 只在有开着的订阅源时出现（见 BookshelfViewModel.rssEntryVisible），设置里也能关。
-                        // Miuix 图标里没有 RSS，用 Material 的线条版（和设置页「订阅源」那一行同一个）
-                        if (rssEntryVisible) {
-                            AppIconButton(onClick = onOpenRss) {
-                                Icon(Icons.Outlined.RssFeed, contentDescription = "订阅")
-                            }
                         }
                         // 导入从右下角的 FAB 挪上来：书架是个网格，FAB 会盖住右下角那本书。
                         // 点了先弹「选文件 / 选文件夹」（同来源管理的「＋」），菜单和按钮放在同一个 Box 里、从按钮上弹出来
@@ -643,39 +670,63 @@ fun BookshelfScreen(
         },
         snackbarHost = { AppSnackbarHost(snackbar) },
         floatingToolbar = {
-            // 同一个底部悬浮槽里两样，同一时刻只亮一个：平时（隐藏区展开着）是隐藏区胶囊，多选时让位给操作条。
-            // 底边居中对齐：一个滑出、一个滑入的那一下，两颗胶囊叠在同一个位置
-            Box(contentAlignment = Alignment.BottomCenter) {
-            HiddenCapsule(
-                visible = showHidden && showShelf && !selectionMode,
-                requireAuth = requireAuth,
-                biometricAvailable = biometricAvailable,
-                onToggleAuth = { viewModel.setHiddenRequireAuth(it) },
-                // ✕ = 退出整个隐藏区（胶囊收起 + 书藏回去），与长按标题一键收摊等价
-                onCollapse = { viewModel.collapseHiddenAll() },
-                onHeightChange = { hiddenBarHeight = it },
-            )
-            BatchActionBar(
-                visible = selectionMode,
-                actions = buildList {
-                    if (canCreateSeries) {
-                        add(BatchAction(AppIcons.Notes, "合订", onClick = { showSeriesEditor = true }))
+            Column(
+                modifier = Modifier.onFloatingToolbarHeightChanged { floatingToolbarHeight = it },
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                if (speech != null && speechBook != null) {
+                    key(speech) {
+                        ShelfSpeechPlayer(
+                            book = speechBook,
+                            speech = speech,
+                            visible = showSpeechPlayer,
+                            hiddenAnchor = hiddenAnchor,
+                            onOpen = { anchor ->
+                                viewModel.freezeShelfOrder(books)
+                                onOpenBook(
+                                    speechBook.id,
+                                    BookLaunchSource.fromAnchor(
+                                        anchor = anchor,
+                                        windowSize = windowSize,
+                                        title = speechBook.displayTitle,
+                                        cornerRadiusPx = speechCoverCornerPx,
+                                        placeholderChars = 1,
+                                        isRtl = isRtl,
+                                    ),
+                                )
+                            },
+                        )
                     }
-                    add(
-                        BatchAction(AppIcons.Folder, "分组", onClick = {
-                            groupInput = ""
-                            showGroupAssign = true
-                        }),
+                }
+                // 隐藏区胶囊和多选操作条共用底部位置，切换时从这里进出。
+                Box(contentAlignment = Alignment.BottomCenter) {
+                    HiddenCapsule(
+                        visible = showHidden && showShelf && !selectionMode,
+                        requireAuth = requireAuth == true,
+                        onToggleAuth = { viewModel.setHiddenRequireAuth(it) },
+                        // ✕ = 退出整个隐藏区（胶囊收起 + 书藏回去），与长按标题一键收摊等价
+                        onCollapse = { viewModel.collapseHiddenAll() },
                     )
-                    // 隐藏相关只在隐藏区露面 —— 平时这里出现「隐藏」等于把功能写在脸上
-                    if (showHidden) {
-                        add(BatchAction(AppIcons.Hide, "隐藏", onClick = { viewModel.setHiddenSelected(true) }))
-                        add(BatchAction(AppIcons.Show, "取消隐藏", onClick = { viewModel.setHiddenSelected(false) }))
-                    }
-                    add(BatchAction(AppIcons.Delete, "移出书架", onClick = { confirmBatchDelete = true }))
-                },
-                onHeightChange = { batchBarHeight = it },
-            )
+                    BatchActionBar(
+                        visible = selectionMode,
+                        actions = buildList {
+                            if (canCreateSeries) {
+                                add(BatchAction(AppIcons.Notes, "合订", onClick = { showSeriesEditor = true }))
+                            }
+                            add(
+                                BatchAction(AppIcons.Folder, "分组", onClick = {
+                                    showGroupAssign = true
+                                }),
+                            )
+                            // 隐藏相关只在隐藏区露面 —— 平时这里出现「隐藏」等于把功能写在脸上
+                            if (showHidden) {
+                                add(BatchAction(AppIcons.Hide, "隐藏", onClick = { viewModel.setHiddenSelected(true) }))
+                                add(BatchAction(AppIcons.Show, "取消隐藏", onClick = { viewModel.setHiddenSelected(false) }))
+                            }
+                            add(BatchAction(AppIcons.Delete, "移出书架", onClick = { confirmBatchDelete = true }))
+                        },
+                    )
+                }
             }
         },
     ) { padding ->
@@ -709,12 +760,8 @@ fun BookshelfScreen(
             // 垫在列表开头，导航栏的高度垫在末尾 —— 书封既能滚到顶栏下面透出来，也能滚到手势条下面，
             // 而第一排、最后一排仍能完整露出来（见 AppScaffold / horizontalOnly）
             val topInset = padding.calculateTopPadding()
-            // 底部还压着悬浮胶囊（多选的操作条 / 隐藏区胶囊）：最后一排要能滚到它上面
-            val bottomInset = padding.calculateBottomPadding() + when {
-                selectionMode -> batchBarHeight
-                showHidden -> hiddenBarHeight
-                else -> 0.dp
-            }
+            // 最后一排要能滚到书架底部的所有悬浮条上方。
+            val bottomInset = padding.calculateBottomPadding() + floatingToolbarHeight
             // Miuix 的下拉刷新（HyperOS 那种把内容往下拽、顶上冒出圆圈与一行状态字）。
             // 状态字默认是英文，这里换成中文 —— 书架下拉干的是「追更」，字也照这个说
             PullToRefresh(
@@ -728,8 +775,6 @@ fun BookshelfScreen(
                 contentPadding = PaddingValues(top = topInset),
                 refreshTexts = REFRESH_TEXTS,
             ) {
-                // 在 items 外面读一次：animationsEnabled() 内部会挂一个 ContentObserver，
-                // 写进 items 里就是每本书挂一个
                 val motionOn = animationsEnabled()
                 // 动效走主题令牌（全局唯一来源）：位移用 spatial、淡入淡出用 effects。
                 // 进出隐藏区时整批书凭空出现/消失，从前是硬闪 —— 看不出
@@ -759,12 +804,26 @@ fun BookshelfScreen(
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     if (selectionMode) viewModel.toggleSelect(book.id) else actionTarget = book
                 }
-                fun click(book: BookEntity, bounds: Rect?) {
+                val topCoverPx = with(density) { topInset.toPx() }
+                val bottomCoverPx = with(density) { bottomInset.toPx() }
+                fun click(book: BookEntity, anchor: CoverAnchor, placeholderChars: Int = 14) {
                     if (selectionMode) viewModel.toggleSelect(book.id)
                     else {
                         // 先冻住书架顺序再进书：开书会把它顶到第一位，退出动画却要缩回这里
                         viewModel.freezeShelfOrder(books)
-                        onOpenBook(book.id, originOf(bounds, windowSize))
+                        onOpenBook(
+                            book.id,
+                            BookLaunchSource.fromAnchor(
+                                anchor = anchor,
+                                windowSize = windowSize,
+                                title = book.displayTitle,
+                                cornerRadiusPx = coverCornerPx,
+                                placeholderChars = placeholderChars,
+                                isRtl = isRtl,
+                                topCoverPx = topCoverPx,
+                                bottomCoverPx = bottomCoverPx,
+                            ),
+                        )
                     }
                 }
                 when {
@@ -817,8 +876,9 @@ fun BookshelfScreen(
                                     ContinueReadingCard(
                                         book = hero,
                                         loadChapterTitle = viewModel::chapterTitle,
-                                        onClick = { bounds -> click(hero, bounds) },
+                                        onClick = { anchor -> click(hero, anchor, placeholderChars = 14) },
                                         onLongClick = { longPress(hero) },
+                                        hiddenAnchor = hiddenAnchor,
                                     )
                                     bookMenu(hero)
                                 }
@@ -852,8 +912,10 @@ fun BookshelfScreen(
                                     selected = book.id in selected,
                                     selectionMode = selectionMode,
                                     showLatestChapter = ShelfColumns.showsLatestChapter(columns),
-                                    onClick = { bounds -> click(book, bounds) },
+                                    titleLines = titleLines,
+                                    onClick = { anchor -> click(book, anchor, placeholderChars = 14) },
                                     onLongClick = { longPress(book) },
+                                    hiddenAnchor = hiddenAnchor,
                                 )
                                 bookMenu(book)
                             }
@@ -888,8 +950,9 @@ fun BookshelfScreen(
                                     ContinueReadingCard(
                                         book = hero,
                                         loadChapterTitle = viewModel::chapterTitle,
-                                        onClick = { bounds -> click(hero, bounds) },
+                                        onClick = { anchor -> click(hero, anchor, placeholderChars = 14) },
                                         onLongClick = { longPress(hero) },
+                                        hiddenAnchor = hiddenAnchor,
                                     )
                                     bookMenu(hero)
                                 }
@@ -925,8 +988,9 @@ fun BookshelfScreen(
                                     selected = book.id in selected,
                                     selectionMode = selectionMode,
                                     position = groupPosition(index, shelfItems.size),
-                                    onClick = { bounds -> click(book, bounds) },
+                                    onClick = { anchor -> click(book, anchor, placeholderChars = 2) },
                                     onLongClick = { longPress(book) },
+                                    hiddenAnchor = hiddenAnchor,
                                 )
                                 bookMenu(book)
                             }
@@ -935,6 +999,10 @@ fun BookshelfScreen(
                 }
             }
         }
+    }
+
+    migrationState?.let { state ->
+        ShelfMigrationSheet(state, migration, pickFolder = { originalBooks.launch(null) })
     }
 
     if (showWatchedFolders) {
@@ -971,33 +1039,13 @@ fun BookshelfScreen(
         )
     }
 
-    groupTarget?.takeIf { it.stillVisible() }?.let { book ->
-        fun dismissGroupTarget() {
-            groupTarget = null
-            groupInput = ""
-        }
-        AppAlertDialog(
-            onDismissRequest = { dismissGroupTarget() },
-            title = "设置分组",
-            confirmText = "确定",
-            onConfirm = {
-                viewModel.assignGroup(book.id, groupInput)
-                dismissGroupTarget()
-            },
-            content = {
-                CompactTextField(
-                    value = groupInput,
-                    onValueChange = { groupInput = it },
-                    placeholder = "分组名，留空则移出",
-                )
-                if (groups.isNotEmpty()) {
-                    ChipRow(
-                        options = groups,
-                        selectedIndex = groups.indexOf(groupInput),
-                        onSelect = { groupInput = groups[it] },
-                    )
-                }
-            },
+    val editing = groupTarget?.takeIf { it.stillVisible() }
+    if (editing != null || (showGroupAssign && selectionMode)) {
+        ShelfGroupsSheet(
+            books = if (editing != null) listOf(editing) else selectedBooks,
+            groups = groups,
+            onDismiss = { groupTarget = null; showGroupAssign = false },
+            onSave = { changes -> viewModel.editGroups(editing?.id, changes) },
         )
     }
 
@@ -1005,51 +1053,20 @@ fun BookshelfScreen(
         RemoveFromShelfDialog(
             books = listOf(book),
             onDismiss = { deleteTarget = null },
-            onRemove = { clearFiles ->
-                viewModel.removeBooks(listOf(book.id), clearFiles)
+            onRemove = { clearFiles, deleteCompletely ->
+                viewModel.removeBooks(listOf(book.id), clearFiles, deleteCompletely)
                 deleteTarget = null
             },
         )
     }
 
-    if (showGroupAssign) {
-        fun dismissGroupAssign() {
-            showGroupAssign = false
-            groupInput = ""
-        }
-        AppAlertDialog(
-            onDismissRequest = { dismissGroupAssign() },
-            title = "设置分组",
-            confirmText = "确定",
-            onConfirm = {
-                val name = groupInput
-                dismissGroupAssign()
-                viewModel.assignGroupSelected(name)
-            },
-            content = {
-                CompactTextField(
-                    value = groupInput,
-                    onValueChange = { groupInput = it },
-                    placeholder = "分组名，留空则移出",
-                )
-                if (groups.isNotEmpty()) {
-                    // 已有分组一键选中，省得每次手打（还容易打错，打错就多出一个组）
-                    ChipRow(
-                        options = groups,
-                        selectedIndex = groups.indexOf(groupInput),
-                        onSelect = { groupInput = groups[it] },
-                    )
-                }
-            },
-        )
-    }
 
     if (confirmBatchDelete) {
         RemoveFromShelfDialog(
-            books = allBooks.filter { it.id in selected && it.stillVisible() },
+            books = selectedBooks,
             onDismiss = { confirmBatchDelete = false },
-            onRemove = { clearFiles ->
-                viewModel.removeBooks(selected.toList(), clearFiles)
+            onRemove = { clearFiles, deleteCompletely ->
+                viewModel.removeBooks(selectedBooks.map { it.id }, clearFiles, deleteCompletely)
                 confirmBatchDelete = false
             },
         )
@@ -1069,16 +1086,18 @@ private fun BookShelfListRow(
     selected: Boolean,
     selectionMode: Boolean,
     position: SettingGroupPosition,
-    onClick: (Rect?) -> Unit,
+    onClick: (CoverAnchor) -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
+    hiddenAnchor: CoverAnchor? = null,
 ) {
-    val cover = remember { CoverAnchor() }
+    val cover = remember(book.id, book.displayCoverPath) { CoverAnchor() }
     val leadingContent: @Composable () -> Unit = {
         BookShelfListLeading(
             book = book,
             selectionMode = selectionMode,
             anchor = cover,
+            hidden = hiddenAnchor === cover,
         )
     }
     val trailingContent: (@Composable () -> Unit)? = if (selectionMode) {
@@ -1110,7 +1129,7 @@ private fun BookShelfListRow(
         null
     }
     val headline: @Composable () -> Unit = {
-        Text(book.title, style = ContentListDefaults.titleStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(book.displayTitle, style = ContentListDefaults.titleStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 
     val colors = ContentListDefaults.plainColors()
@@ -1118,7 +1137,7 @@ private fun BookShelfListRow(
     if (selectionMode) {
         ContentListItem(
             checked = selected,
-            onCheckedChange = { onClick(cover.boundsInWindow()) },
+            onCheckedChange = { onClick(cover) },
             onLongClick = onLongClick,
             modifier = modifier,
             leadingContent = leadingContent,
@@ -1131,7 +1150,7 @@ private fun BookShelfListRow(
         )
     } else {
         ContentListItem(
-            onClick = { onClick(cover.boundsInWindow()) },
+            onClick = { onClick(cover) },
             onLongClick = onLongClick,
             modifier = modifier,
             leadingContent = leadingContent,
@@ -1149,15 +1168,17 @@ private fun BookShelfListLeading(
     book: BookEntity,
     selectionMode: Boolean,
     anchor: CoverAnchor,
+    hidden: Boolean = false,
 ) {
     val coverShape = AppShapes.small
     Box(
         Modifier
             .width(Dimens.coverThumbWidth)
-            .height(Dimens.coverThumbHeight),
+            .height(Dimens.coverThumbHeight)
+            .graphicsLayer { alpha = if (hidden) 0f else 1f },
     ) {
         BookCover(
-            title = book.title,
+            title = book.displayTitle,
             coverModel = book.displayCoverPath,
             // 多选时勾没勾只看行尾的勾选框（HyperOS 编辑模式），书封不再另描一圈强调色
             modifier = Modifier
@@ -1166,6 +1187,9 @@ private fun BookShelfListLeading(
             placeholderChars = 2,
             shelfThumbnail = true,
             fixedSize = DpSize(Dimens.coverThumbWidth, Dimens.coverThumbHeight),
+            onCoverResult = { state ->
+                anchor.coverImage = (state as? AsyncImagePainter.State.Success)?.result?.image
+            },
             // 书名是这一行的标题，封面不再进读屏
             contentDescription = null,
         )
@@ -1208,12 +1232,14 @@ private fun BookCard(
     selectionMode: Boolean,
     /** 每行 5 本时格子太窄，最新章不印（见 [ShelfColumns.showsLatestChapter]） */
     showLatestChapter: Boolean,
-    onClick: (Rect?) -> Unit,
+    titleLines: Int,
+    onClick: (CoverAnchor) -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
+    hiddenAnchor: CoverAnchor? = null,
 ) {
     // 用封面（而不是整张卡片）的位置：展开动画应该从书封长出来，标题那一行不算
-    val cover = remember { CoverAnchor() }
+    val cover = remember(book.id, book.displayCoverPath) { CoverAnchor() }
     // 与 BookCover 的 shape 对齐 —— 选中描边若用 medium，封面却是 small，就会看出「框套框」
     val coverShape = AppShapes.small
     // 按下整本书（封面连书名）微微沉下去，HyperOS 桌面图标那种手感；见 sinkOnPress
@@ -1235,7 +1261,7 @@ private fun BookCard(
                 indication = null,
                 // 平时整张卡就是一个按钮（点开读、长按出菜单）；多选时角色由上面的 Checkbox 给
                 role = if (selectionMode) null else Role.Button,
-                onClick = { onClick(cover.boundsInWindow()) },
+                onClick = { onClick(cover) },
                 onLongClick = onLongClick,
             )
     ) {
@@ -1245,10 +1271,11 @@ private fun BookCard(
         Box(
             Modifier
                 .fillMaxWidth()
-                .aspectRatio(3f / 4f),
+                .aspectRatio(3f / 4f)
+                .graphicsLayer { alpha = if (hiddenAnchor === cover) 0f else 1f },
         ) {
             BookCover(
-                title = book.title,
+                title = book.displayTitle,
                 coverModel = book.displayCoverPath,
                 modifier = Modifier
                     .fillMaxSize()
@@ -1256,6 +1283,9 @@ private fun BookCard(
                 // 默认封面有三行可用，别把书名截半截：「女总裁的全能兵王」take(6) = 「女总裁的全能」
                 placeholderChars = 14,
                 shelfThumbnail = true,
+                onCoverResult = { state ->
+                    cover.coverImage = (state as? AsyncImagePainter.State.Success)?.result?.image
+                },
                 // 卡片下面就印着书名，封面不再进读屏
                 contentDescription = null,
             )
@@ -1310,9 +1340,9 @@ private fun BookCard(
             }
         }
         Text(
-            book.title,
+            book.displayTitle,
             style = MiuixTheme.textStyles.footnote1,
-            maxLines = 1,
+            maxLines = titleLines,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(top = Dimens.gapXS),
         )
@@ -1350,19 +1380,21 @@ private fun BookCard(
 private fun HiddenCapsule(
     visible: Boolean,
     requireAuth: Boolean,
-    biometricAvailable: Boolean,
     onToggleAuth: (Boolean) -> Unit,
     onCollapse: () -> Unit,
-    onHeightChange: (Dp) -> Unit,
 ) {
     val scheme = MiuixTheme.colorScheme
-    // 开关显示的是偏好本身；能不能拨：能验证就能开关，不能验证则只许关
-    val toggleEnabled = biometricAvailable || requireAuth
-    FloatingGlassBar(visible = visible, onHeightChange = onHeightChange) { floor ->
-        // 「拨不了」时那行字用说明色：玻璃上按最坏的底推一档（见 FloatingGlassBar 的 floor）
-        val summary = remember(scheme.onSurfaceVariantSummary, floor) {
-            AppThemes.readableOn(scheme.onSurfaceVariantSummary, floor)
+    FloatingGlassBar(visible = visible) { contrast ->
+        // 只在胶囊显示时查询锁屏状态，避免侧滑露出普通书架时同步访问系统。
+        // 从系统设置回来时刷新。展开前的验证仍由 revealHidden 现查。
+        val context = LocalContext.current
+        var biometricAvailable by remember(context) { mutableStateOf(BiometricAuth.isAvailable(context)) }
+        LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+            biometricAvailable = BiometricAuth.isAvailable(context)
         }
+        val toggleEnabled = biometricAvailable || requireAuth
+        val text = contrast.readable(scheme.onSurface)
+        val summary = contrast.readable(scheme.onSurfaceVariantSummary)
         Row(
             Modifier.padding(start = Dimens.gapL, end = Dimens.gapXS),
             verticalAlignment = Alignment.CenterVertically,
@@ -1370,14 +1402,14 @@ private fun HiddenCapsule(
             Icon(
                 AppIcons.Unlock,
                 contentDescription = null,
-                tint = scheme.onSurface,
+                tint = text,
                 modifier = Modifier.size(Dimens.iconSm),
             )
             Text(
                 "隐藏区",
                 style = MiuixTheme.textStyles.body2,
                 fontWeight = FontWeight.Medium,
-                color = scheme.onSurface,
+                color = text,
                 maxLines = 1,
                 modifier = Modifier.padding(start = Dimens.gapXS),
             )
@@ -1409,7 +1441,7 @@ private fun HiddenCapsule(
                         else -> "无法上锁"
                     },
                     style = MiuixTheme.textStyles.body2,
-                    color = if (biometricAvailable) scheme.onSurface else summary,
+                    color = if (biometricAvailable) text else summary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),

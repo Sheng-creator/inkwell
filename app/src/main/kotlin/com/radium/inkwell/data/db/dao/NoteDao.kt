@@ -35,11 +35,11 @@ interface NoteDao {
     @Upsert
     suspend fun upsert(note: NoteEntity)
 
-    /** 改笔记正文，并**同时更新 updatedAt** —— 将来同步合并靠它做 LWW 裁决，理由同 [BookmarkDao.softDelete] */
+    /** 改笔记正文，并**同时更新 updatedAt** —— 将来同步合并靠它做 LWW 裁决，理由同 [SyncBookmarkDao.softDelete] */
     @Query("UPDATE notes SET noteText = :noteText, updatedAt = :now WHERE id = :id")
     suspend fun updateText(id: String, noteText: String, now: Long)
 
-    /** 软删除：写墓碑时间戳，并**同时更新 updatedAt**，理由同 [BookmarkDao.softDelete] */
+    /** 软删除：写墓碑时间戳，并**同时更新 updatedAt**，理由同 [SyncBookmarkDao.softDelete] */
     @Query("UPDATE notes SET deletedAt = :now, updatedAt = :now WHERE id = :id")
     suspend fun softDelete(id: String, now: Long)
 }

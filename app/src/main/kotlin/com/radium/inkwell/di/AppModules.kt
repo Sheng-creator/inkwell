@@ -24,9 +24,11 @@ import com.radium.inkwell.data.repo.ReplaceRuleRepository
 import com.radium.inkwell.data.repo.WebDavRepository
 import com.radium.inkwell.data.repo.DriveSyncRepository
 import com.radium.inkwell.data.repo.LegacyBackupStore
+import com.radium.inkwell.data.source.IcuChineseConverter
 import com.radium.inkwell.data.source.SourceLoginSessions
 import com.radium.inkwell.ui.bookshelf.BookshelfViewModel
 import com.radium.inkwell.ui.reader.ReaderViewModel
+import com.radium.inkwell.ui.reader.projectSimplifiedText
 import com.radium.inkwell.ui.search.SearchViewModel
 import com.radium.inkwell.ui.sourcedetail.SourceDetailViewModel
 import com.radium.inkwell.ui.sourcemanage.SourceManageViewModel
@@ -47,21 +49,16 @@ val appModule = module {
             .build()
     }
     single { get<InkwellDb>().bookDao() }
+    single { get<InkwellDb>().bookmarkDao() }
     single { get<InkwellDb>().chapterDao() }
     single { get<InkwellDb>().bookSourceDao() }
     single { get<InkwellDb>().bookSourceHitDao() }
     single { get<InkwellDb>().replaceRuleDao() }
-    single { get<InkwellDb>().rssSourceDao() }
     single { get<InkwellDb>().readingStatDao() }
     single { get<InkwellDb>().rssArticleDao() }
-    single { get<InkwellDb>().bookmarkDao() }
+    single { get<InkwellDb>().syncBookmarkDao() }
     single { get<InkwellDb>().noteDao() }
-    single {
-        val context = androidContext()
-        com.radium.inkwell.data.repo.ReadingStatsRepository(get(), get(), get()) {
-            com.radium.inkwell.ui.stats.ReadingWidgetProvider.refresh(context)
-        }
-    }
+    single { com.radium.inkwell.data.repo.ReadingStatsRepository(get(), get(), get()) }
 
     // EPUB/MOBI 的 sniff 靠魔数，txt 兜底放最后
     // txt 的解码结果与拆章表缓存在系统可清理的缓存目录：没了只是下次打开慢一次（见 TxtParser / TxtCache）
@@ -104,11 +101,11 @@ val appModule = module {
         )
     }
     // Rhino 解释执行 JS 规则（与 Legado 同引擎）；脚本里的繁简转换用系统 ICU，java.androidId() 给本机随机的设备号
-    single { com.radium.inkwell.data.source.IcuChineseConverter() }
+    single { IcuChineseConverter() }
     single<com.radium.inkwell.core.source.js.ScriptRuntime> {
         val deviceId = com.radium.inkwell.data.source.ScriptDeviceId(androidContext())
         com.radium.inkwell.core.source.js.RhinoScriptRuntime(
-            chineseConverter = get<com.radium.inkwell.data.source.IcuChineseConverter>(),
+            chineseConverter = get<IcuChineseConverter>(),
             deviceId = deviceId::get,
         )
     }
@@ -118,28 +115,29 @@ val appModule = module {
     }
     single {
         val replaceRules = get<ReplaceRuleRepository>()
+        val chinese = get<IcuChineseConverter>()
         BookSourceEngine(
             http = get(),
             scriptRuntime = get(),
             renderer = get(),
             globalPurify = { source, bookTitle -> replaceRules.purifyFor(source, bookTitle) },
+            projectSimplified = { projectSimplifiedText(it, chinese::toSimplified) },
             sessionStore = get<SourceLoginSessions>(),
         )
     }
-    single { com.radium.inkwell.core.source.rss.RssEngine(http = get(), scriptRuntime = get(), renderer = get()) }
     // 新建书源的页面识别：与引擎共用抓取客户端（同一套 UA、Cookie、私网防护）、WebView 渲染回退、
     // 脚本运行时与全局净化 —— 「高级」页的试抓要和加书后的正式引擎一个样
     single {
         val replaceRules = get<ReplaceRuleRepository>()
+        val chinese = get<IcuChineseConverter>()
         com.radium.inkwell.core.source.detect.SiteAnalyzer(
             http = get(),
             renderer = get(),
             scriptRuntime = get(),
             globalPurify = { source, bookTitle -> replaceRules.purifyFor(source, bookTitle) },
+            projectSimplified = { projectSimplifiedText(it, chinese::toSimplified) },
         )
     }
-    single { com.radium.inkwell.data.repo.RssRepository(get(), get()) }
-    single { com.radium.inkwell.data.repo.RssFeedRepository(get(), get(), get()) }
     // 更新用的通用 HTTP 客户端（检查 + 下载安装包 + 反馈上报）
     single {
         okhttp3.OkHttpClient.Builder()
@@ -167,6 +165,7 @@ val appModule = module {
         val prefs = get<com.radium.inkwell.data.prefs.AppPrefs>()
         com.radium.inkwell.update.UpdateManager(get(), get(), get(), prefs::githubRetryAt, prefs::recordGithubRateLimit)
     }
+    single { com.radium.inkwell.update.UpdateDownloader(androidContext(), get()) }
     // 启动时查更新、书架齿轮与设置页的红点读它（见 UpdateNotifier）
     single { com.radium.inkwell.update.UpdateNotifier(androidContext(), get(), get()) }
 
@@ -177,6 +176,7 @@ val appModule = module {
     single { BookmarkRepository(get()) }
     single { NoteRepository(get()) }
     single { com.radium.inkwell.data.repo.LocalFolderScanner(androidContext()) }
+    single { com.radium.inkwell.data.repo.LegadoShelfImporter(androidContext(), get(), get(), get(), get()) }
     single { com.radium.inkwell.data.repo.LocalFolderLibrary(androidContext(), get(), get()) }
     single { NetBookRepository(get(), get(), get(), get(), get(), get(), get<WebDavRepository>()::nativeAnchor) }
     single { AutoSourceSwitcher(get(), get()) }
@@ -184,7 +184,7 @@ val appModule = module {
     // Legacy 载荷的组装/写回：WebDAV 与 Google Drive 两条同步通道共用（参数顺序 = 构造顺序，末尾 lambda 是 deviceId）
     single {
         LegacyBackupStore(
-            get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(),
+            get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(),
         ) { get<WebDavPrefs>().deviceId() }
     }
     single { WebDavRepository(get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get()) }
@@ -195,7 +195,10 @@ val appModule = module {
 
     viewModel { BookshelfViewModel(get(), get(), get(), get(), get(), get(), get(), get()) }
     viewModel { (bookId: String) ->
-        ReaderViewModel(bookId, get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get())
+        ReaderViewModel(
+            bookId, get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(),
+            get(), get(), get(), get(), get(), get(), get(), bookmarkDao = get(),
+        )
     }
     viewModel { SearchViewModel(get(), get(), get(), get()) }
     viewModel { (results: List<com.radium.inkwell.core.source.SearchResult>) ->
@@ -204,7 +207,7 @@ val appModule = module {
     viewModel { com.radium.inkwell.ui.explore.ExploreViewModel(get(), get(), get(), get()) }
     viewModel { (bookId: String) -> com.radium.inkwell.ui.detail.BookDetailViewModel(bookId, get(), get(), get(), get(), get(), get()) }
     // 校验挂在应用级单例上，离开书源管理页也照跑（见 SourceChecker）
-    single { com.radium.inkwell.ui.sourcemanage.SourceChecker(get(), get(), get()) }
+    single { com.radium.inkwell.ui.sourcemanage.SourceChecker(androidContext(), get(), get(), get()) }
     // 整本缓存同理：离开详情页照常跑
     single { com.radium.inkwell.data.repo.OfflineDownloader(get(), get(), get(), get(), get()) }
     viewModel { SourceManageViewModel(androidContext(), get(), get(), get()) }
@@ -216,14 +219,4 @@ val appModule = module {
     viewModel { com.radium.inkwell.ui.settings.DeveloperViewModel(get(), get()) }
     viewModel { com.radium.inkwell.ui.stats.ReadingStatsViewModel(get(), get()) }
     viewModel { com.radium.inkwell.ui.replace.ReplaceRuleViewModel(androidContext(), get(), get(), get(), get()) }
-    viewModel { com.radium.inkwell.ui.rss.RssSourceViewModel(androidContext(), get(), get()) }
-    // 空串 = 看「全部」（Koin 的参数别传 null）
-    viewModel { (sourceId: String) -> com.radium.inkwell.ui.rss.RssTimelineViewModel(sourceId.ifBlank { null }, get(), get()) }
-    // 后两个：文章的原网页才有的地址、标题；单网页源传空串（参数按位置解构，两个入口都得传满三个）
-    viewModel { (sourceId: String, url: String, title: String) ->
-        com.radium.inkwell.ui.rss.RssWebViewModel(sourceId, get(), url.ifBlank { null }, title.ifBlank { null })
-    }
-    viewModel { (args: com.radium.inkwell.ui.rss.RssArticleArgs) ->
-        com.radium.inkwell.ui.rss.RssArticleViewModel(args, get(), get())
-    }
 }

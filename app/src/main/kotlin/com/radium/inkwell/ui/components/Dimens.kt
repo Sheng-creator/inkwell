@@ -135,12 +135,6 @@ object Dimens {
     /** 列表里的书封缩略图 */
     val coverThumbWidth = 48.dp
     val coverThumbHeight = 64.dp
-    /**
-     * 订阅页文章行的配图缩略图（4:3 横的）。书封那一对是竖的 3:4：文章配图大多是横图，塞进竖框裁掉大半，
-     * 只剩中间一条看不出是什么。高度对齐两行标题 + 一行来源的高度
-     */
-    val articleThumbWidth = 80.dp
-    val articleThumbHeight = 60.dp
     /** 详情 / 预览页书封（3:4） */
     val coverDetailWidth = 96.dp
     val coverDetailHeight = 128.dp
@@ -153,6 +147,8 @@ object Dimens {
     val bookshelfGridMin = 96.dp
     val bookshelfGridMin4 = 76.dp
     val bookshelfGridMin5 = 60.dp
+    /** 书架浮动播放条的最大宽度，较窄的书架栏按可用空间缩放。 */
+    val shelfSpeechPlayerMaxWidth = 288.dp
     /** 进书 splash 居中显示的书封。3:4，比列表缩略图大一档，但**远不到铺满**（铺满会被拉糊） */
     val readerSplashCoverWidth = 120.dp
     val readerSplashCoverHeight = 160.dp

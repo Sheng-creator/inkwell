@@ -15,7 +15,9 @@ import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.preferencesDataStore
 import com.radium.inkwell.reader.api.BatteryDisplayStyle
+import com.radium.inkwell.reader.api.DialogueHighlightStyle
 import com.radium.inkwell.reader.api.FlipAnimation
+import com.radium.inkwell.reader.api.PageInfoItem
 import com.radium.inkwell.reader.api.ReaderSettings
 import com.radium.inkwell.reader.api.ReaderTheme
 import com.radium.inkwell.reader.api.TapZones
@@ -130,14 +132,23 @@ class ReaderPrefs internal constructor(
         val BG_IMAGE_NIGHT = stringPreferencesKey("bg_image_night")
         val FLIP = stringPreferencesKey("flip")
         val BRIGHTNESS = floatPreferencesKey("brightness")
+        val SCREEN_ORIENTATION = stringPreferencesKey("screen_orientation")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
         val SHOW_BATTERY = booleanPreferencesKey("show_battery")
         val BATTERY_DISPLAY_STYLE = stringPreferencesKey("battery_display_style")
+        val DIALOGUE_HIGHLIGHT = booleanPreferencesKey("dialogue_highlight")
+        val DIALOGUE_HIGHLIGHT_STYLE = stringPreferencesKey("dialogue_highlight_style")
+        val DIALOGUE_HIGHLIGHT_COLOR = longPreferencesKey("dialogue_highlight_color")
+        val SHOW_BOOK_TEXT_COLOR = booleanPreferencesKey("show_book_text_color")
         val SHOW_HEADER = booleanPreferencesKey("show_header")
         val SHOW_STATUS_BAR = booleanPreferencesKey("show_status_bar")
         val RAISE_HEADER = booleanPreferencesKey("raise_header")
         val LIGHTWEIGHT_EFFECTS = booleanPreferencesKey("lightweight_reader_effects")
         val SHOW_FOOTER = booleanPreferencesKey("show_footer")
+        val HEADER_LEFT = stringPreferencesKey("header_left")
+        val HEADER_RIGHT = stringPreferencesKey("header_right")
+        val FOOTER_LEFT = stringPreferencesKey("footer_left")
+        val FOOTER_RIGHT = stringPreferencesKey("footer_right")
         val VOLUME_KEY_FLIP = booleanPreferencesKey("volume_key_flip")
         val FLIP_HAPTIC = booleanPreferencesKey("flip_haptic")
         val SCROLL_CLICK_TO_FLIP = booleanPreferencesKey("scroll_click_to_flip")
@@ -150,6 +161,8 @@ class ReaderPrefs internal constructor(
         val AUTO_FLIP_SECONDS = intPreferencesKey("auto_flip_seconds")
         val PRELOAD_CHAPTERS = intPreferencesKey("preload_chapters")
         val FONT_ID = stringPreferencesKey("font_id")
+        /** 应用界面字体。缺失时沿用旧版共享阅读字体，保证升级后无需重新选择。 */
+        val UI_FONT_ID = stringPreferencesKey("ui_font_id")
         val BODY_FONT_WEIGHT = intPreferencesKey("body_font_weight")
         val FIRST_LINE_INDENT = floatPreferencesKey("first_line_indent")
         val JUSTIFY = booleanPreferencesKey("justify")
@@ -169,6 +182,16 @@ class ReaderPrefs internal constructor(
     /** UI 层算出生效日夜后调这个；主题随之切到对应槽 */
     fun setDarkActive(dark: Boolean) { darkActive.value = dark }
 
+    // 屏幕方向是本机偏好，独立于排版方案和 WebDAV 同步。
+    internal val screenOrientation: StateFlow<ReaderOrientation> = store.data.map { prefs ->
+        ReaderOrientation.entries.firstOrNull { it.name == prefs[Keys.SCREEN_ORIENTATION] }
+            ?: ReaderOrientation.SYSTEM
+    }.stateIn(scope, SharingStarted.Eagerly, ReaderOrientation.SYSTEM)
+
+    internal suspend fun setScreenOrientation(orientation: ReaderOrientation) {
+        store.edit { it[Keys.SCREEN_ORIENTATION] = orientation.name }
+    }
+
     // 热 StateFlow：进阅读页时 `.value` 应已是真实设置，ViewModel 首帧就用它播种。
     // 初始占位也按系统日夜给出深/浅底，避免 DataStore 首次读到之前那一帧仍是浅色默认。
     //
@@ -186,6 +209,12 @@ class ReaderPrefs internal constructor(
         ReaderSettings(theme = if (initiallyDark) ReaderTheme.NIGHT else ReaderTheme.PAPER),
     )
 
+    /** 书架、设置和弹层使用的应用字体。书籍排版启用单书范围时，不会把界面字体带进单书范围。 */
+    val uiFontId: StateFlow<String> = store.data
+        .map { it[Keys.UI_FONT_ID] ?: it[Keys.FONT_ID] ?: ReaderSettings.FONT_SYSTEM }
+        .distinctUntilChanged()
+        .stateIn(scope, SharingStarted.Eagerly, ReaderSettings.FONT_SYSTEM)
+
     private fun readSettings(p: Preferences, dark: Boolean): ReaderSettings {
         val customPaper = ReaderPaperPrefs.custom(p, dark)
         val paperPresets = ReaderPaperPrefs.presets(p)
@@ -202,7 +231,7 @@ class ReaderPrefs internal constructor(
             paragraphSpacingEm = p[Keys.PARA_SPACING] ?: 0.6f,
             marginHorizontalDp = p[Keys.MARGIN_H] ?: 24f,
             marginVerticalDp = p[Keys.MARGIN_V] ?: 28f,
-            firstLineIndentEm = p[Keys.FIRST_LINE_INDENT] ?: 2f,
+            firstLineIndentEm = p[Keys.FIRST_LINE_INDENT] ?: ReaderSettings.DEFAULT_FIRST_LINE_INDENT_EM,
             justify = p[Keys.JUSTIFY] ?: true,
             letterSpacingEm = p[Keys.LETTER_SPACING] ?: 0f,
             theme = ReaderPaperPrefs.active(p, dark, customPaper, paperPresets),
@@ -215,11 +244,22 @@ class ReaderPrefs internal constructor(
             keepScreenOn = p[Keys.KEEP_SCREEN_ON] ?: true,
             showBattery = p[Keys.SHOW_BATTERY] ?: true,
             batteryDisplayStyle = decodeBatteryDisplayStyle(p[Keys.BATTERY_DISPLAY_STYLE]) ?: BatteryDisplayStyle.ICON,
+            dialogueHighlight = p[Keys.DIALOGUE_HIGHLIGHT] ?: false,
+            dialogueHighlightStyle = decodeDialogueHighlightStyle(p[Keys.DIALOGUE_HIGHLIGHT_STYLE])
+                ?: DialogueHighlightStyle.COLOR,
+            dialogueHighlightColor = p[Keys.DIALOGUE_HIGHLIGHT_COLOR]?.takeIf { it in OPAQUE_ARGB }?.toInt(),
+            showBookTextColor = p[Keys.SHOW_BOOK_TEXT_COLOR] ?: true,
             showHeader = p[Keys.SHOW_HEADER] ?: true,
             showStatusBar = p[Keys.SHOW_STATUS_BAR] ?: false,
             raiseHeader = p[Keys.RAISE_HEADER] ?: false,
             lightweightEffects = p[Keys.LIGHTWEIGHT_EFFECTS] ?: false,
             showFooter = p[Keys.SHOW_FOOTER] ?: true,
+            headerLeft = decodePageInfoItem(p[Keys.HEADER_LEFT]) ?: PageInfoItem.CHAPTER_TITLE,
+            headerRight = decodePageInfoItem(p[Keys.HEADER_RIGHT]) ?: PageInfoItem.NONE,
+            footerLeft = decodePageInfoItem(p[Keys.FOOTER_LEFT]) ?: PageInfoItem.PAGE,
+            // 旧版用户关过「页脚显示电量」但没有 footer_right 键时，无损迁移为「进度与时间」。
+            footerRight = decodePageInfoItem(p[Keys.FOOTER_RIGHT])
+                ?: if (p[Keys.SHOW_BATTERY] == false) PageInfoItem.PROGRESS_AND_TIME else PageInfoItem.PROGRESS_TIME_BATTERY,
             volumeKeyFlip = p[Keys.VOLUME_KEY_FLIP] ?: true,
             flipHaptic = p[Keys.FLIP_HAPTIC] ?: false,
             scrollClickToFlip = p[Keys.SCROLL_CLICK_TO_FLIP] ?: false,
@@ -237,16 +277,28 @@ class ReaderPrefs internal constructor(
         store.edit { p ->
             val dark = darkActive.value
             val sharedBefore = readSettings(p, dark)
+            val before = bookId?.let { applyBookLayout(sharedBefore, readBookLayout(p, it)) } ?: sharedBefore
+            val hasBookTypographyScope = bookId != null && readBookLayout(p, bookId)?.enabled == true
             writeScopedTypography(p, settings, bookId)
+            if (!hasBookTypographyScope && settings.fontId != before.fontId) p[Keys.UI_FONT_ID] = settings.fontId
             p[Keys.FLIP] = settings.flipAnimation.name
             p[Keys.BRIGHTNESS] = settings.brightnessOverride ?: -1f
             p[Keys.KEEP_SCREEN_ON] = settings.keepScreenOn
-            p[Keys.SHOW_BATTERY] = settings.showBattery
+            p[Keys.SHOW_BATTERY] = settings.showsBatteryInChrome
             p[Keys.BATTERY_DISPLAY_STYLE] = settings.batteryDisplayStyle.name
+            p[Keys.DIALOGUE_HIGHLIGHT] = settings.dialogueHighlight
+            p[Keys.DIALOGUE_HIGHLIGHT_STYLE] = settings.dialogueHighlightStyle.name
+            settings.dialogueHighlightColor?.let { p[Keys.DIALOGUE_HIGHLIGHT_COLOR] = it.toUInt().toLong() }
+                ?: p.remove(Keys.DIALOGUE_HIGHLIGHT_COLOR)
+            p[Keys.SHOW_BOOK_TEXT_COLOR] = settings.showBookTextColor
             p[Keys.SHOW_HEADER] = settings.showHeader
             p[Keys.SHOW_STATUS_BAR] = settings.showStatusBar
             p[Keys.LIGHTWEIGHT_EFFECTS] = settings.lightweightEffects
             p[Keys.SHOW_FOOTER] = settings.showFooter
+            p[Keys.HEADER_LEFT] = settings.headerLeft.name
+            p[Keys.HEADER_RIGHT] = settings.headerRight.name
+            p[Keys.FOOTER_LEFT] = settings.footerLeft.name
+            p[Keys.FOOTER_RIGHT] = settings.footerRight.name
             p[Keys.VOLUME_KEY_FLIP] = settings.volumeKeyFlip
             p[Keys.FLIP_HAPTIC] = settings.flipHaptic
             p[Keys.SCROLL_CLICK_TO_FLIP] = settings.scrollClickToFlip
@@ -272,10 +324,21 @@ class ReaderPrefs internal constructor(
             val before = bookId?.let { applyBookLayout(shared, readBookLayout(p, it)) } ?: shared
             val after = before.change()
             if (before == after) return@edit
+            val hasBookTypographyScope = bookId != null && readBookLayout(p, bookId)?.enabled == true
             writeScopedTypography(p, after, bookId)
+            if (!hasBookTypographyScope && after.fontId != before.fontId) p[Keys.UI_FONT_ID] = after.fontId
             if (bookId == null || readBookLayout(p, bookId)?.enabled != true || before.raiseHeader != after.raiseHeader) {
                 p[Keys.UPDATED_AT] = maxOf(System.currentTimeMillis(), (p[Keys.UPDATED_AT] ?: 0L) + 1)
             }
+        }
+    }
+
+    /** 删除当前应用字体或同步修复字体文件时，将界面字体安全地回退到默认字体。 */
+    suspend fun setUiFont(fontId: String) {
+        store.edit { p ->
+            if (p[Keys.UI_FONT_ID] == fontId) return@edit
+            p[Keys.UI_FONT_ID] = fontId
+            p[Keys.UPDATED_AT] = maxOf(System.currentTimeMillis(), (p[Keys.UPDATED_AT] ?: 0L) + 1)
         }
     }
 
@@ -436,6 +499,7 @@ class ReaderPrefs internal constructor(
                 Keys.HEADER_TOP_SPACING.name to p[Keys.HEADER_TOP_SPACING]?.toString().orEmpty(),
                 Keys.HEADER_TOP_OFFSET.name to p[Keys.HEADER_TOP_OFFSET]?.toString().orEmpty(),
                 "font_id" to s.fontId,
+                "ui_font_id" to (p[Keys.UI_FONT_ID] ?: s.fontId),
                 Keys.BODY_FONT_WEIGHT.name to s.bodyFontWeight.toString(),
                 "line_spacing" to s.lineSpacingMult.toString(),
                 "para_spacing" to s.paragraphSpacingEm.toString(),
@@ -448,12 +512,20 @@ class ReaderPrefs internal constructor(
                 "flip" to s.flipAnimation.name,
                 "brightness" to (s.brightnessOverride ?: -1f).toString(),
                 "keep_screen_on" to s.keepScreenOn.toString(),
-                Keys.SHOW_BATTERY.name to s.showBattery.toString(),
+                Keys.SHOW_BATTERY.name to s.showsBatteryInChrome.toString(),
                 Keys.BATTERY_DISPLAY_STYLE.name to s.batteryDisplayStyle.name,
+                Keys.DIALOGUE_HIGHLIGHT.name to s.dialogueHighlight.toString(),
+                Keys.DIALOGUE_HIGHLIGHT_STYLE.name to s.dialogueHighlightStyle.name,
+                Keys.DIALOGUE_HIGHLIGHT_COLOR.name to s.dialogueHighlightColor?.toUInt()?.toString().orEmpty(),
+                Keys.SHOW_BOOK_TEXT_COLOR.name to s.showBookTextColor.toString(),
                 "show_header" to s.showHeader.toString(),
                 Keys.SHOW_STATUS_BAR.name to s.showStatusBar.toString(),
                 Keys.RAISE_HEADER.name to s.raiseHeader.toString(),
                 "show_footer" to s.showFooter.toString(),
+                Keys.HEADER_LEFT.name to s.headerLeft.name,
+                Keys.HEADER_RIGHT.name to s.headerRight.name,
+                Keys.FOOTER_LEFT.name to s.footerLeft.name,
+                Keys.FOOTER_RIGHT.name to s.footerRight.name,
                 "volume_key_flip" to s.volumeKeyFlip.toString(),
                 "flip_haptic" to s.flipHaptic.toString(),
                 "scroll_click_to_flip" to s.scrollClickToFlip.toString(),
@@ -490,6 +562,20 @@ class ReaderPrefs internal constructor(
 private fun decodeBatteryDisplayStyle(value: String?): BatteryDisplayStyle? =
     BatteryDisplayStyle.entries.firstOrNull { it.name == value }
 
+private fun decodePageInfoItem(value: String?): PageInfoItem? =
+    PageInfoItem.entries.firstOrNull { it.name == value }
+
+private fun decodeDialogueHighlightStyle(value: String?): DialogueHighlightStyle? =
+    DialogueHighlightStyle.entries.firstOrNull { it.name == value }
+
+private val OPAQUE_ARGB = 0xFF000000L..0xFFFFFFFFL
+
+/** 纸色和对白色均按无符号 ARGB 备份。空串显式恢复默认，缺键或非法颜色保留本机选择。 */
+private fun restoreOpaqueColor(p: MutablePreferences, key: Preferences.Key<Long>, value: String?) {
+    if (value == "") p.remove(key)
+    else value?.toLongOrNull()?.takeIf { it in OPAQUE_ARGB }?.let { p[key] = it }
+}
+
 /** 旧版直接把头部留白用于布局，因此旧键始终保存非负值。 */
 private fun writeHeaderTopSpacing(p: MutablePreferences, spacing: Float?) {
     val keys = ReaderPrefs.Keys
@@ -524,9 +610,7 @@ internal object ReaderPaperPrefs {
 
     fun restorePresets(p: MutablePreferences, values: Map<String, String>) {
         for (key in presetColorKeys) {
-            val value = values[key.name]
-            if (value == "") p.remove(key)
-            else value?.toLongOrNull()?.takeIf { it in 0xFF000000L..0xFFFFFFFFL }?.let { p[key] = it }
+            restoreOpaqueColor(p, key, values[key.name])
         }
     }
 
@@ -616,11 +700,17 @@ internal object ReaderBackupImport {
         }
         listOf(keys.JUSTIFY, keys.KEEP_SCREEN_ON, keys.SHOW_BATTERY, keys.SHOW_HEADER, keys.SHOW_STATUS_BAR, keys.RAISE_HEADER,
             keys.SHOW_FOOTER, keys.VOLUME_KEY_FLIP, keys.FLIP_HAPTIC, keys.SCROLL_CLICK_TO_FLIP, keys.PINCH_FONT_SIZE,
-            keys.EDGE_BRIGHTNESS, keys.SHOW_IMAGES, keys.LOCAL_SHOW_IMAGES).forEach { key ->
+            keys.EDGE_BRIGHTNESS, keys.SHOW_IMAGES, keys.LOCAL_SHOW_IMAGES, keys.DIALOGUE_HIGHLIGHT, keys.SHOW_BOOK_TEXT_COLOR).forEach { key ->
             v[key.name]?.toBooleanStrictOrNull()?.let { p[key] = it }
         }
         decodeBatteryDisplayStyle(v[keys.BATTERY_DISPLAY_STYLE.name])?.let { p[keys.BATTERY_DISPLAY_STYLE] = it.name }
+        listOf(keys.HEADER_LEFT, keys.HEADER_RIGHT, keys.FOOTER_LEFT, keys.FOOTER_RIGHT).forEach { key ->
+            decodePageInfoItem(v[key.name])?.let { p[key] = it.name }
+        }
+        decodeDialogueHighlightStyle(v[keys.DIALOGUE_HIGHLIGHT_STYLE.name])?.let { p[keys.DIALOGUE_HIGHLIGHT_STYLE] = it.name }
+        restoreOpaqueColor(p, keys.DIALOGUE_HIGHLIGHT_COLOR, v[keys.DIALOGUE_HIGHLIGHT_COLOR.name])
         v["font_id"]?.takeIf(fontAvailable)?.let { p[keys.FONT_ID] = it }
+        v["ui_font_id"]?.takeIf(fontAvailable)?.let { p[keys.UI_FONT_ID] = it }
         v[keys.BODY_FONT_WEIGHT.name]?.toIntOrNull()?.takeIf { it in ReaderSettings.BODY_FONT_WEIGHTS }
             ?.let { p[keys.BODY_FONT_WEIGHT] = it }
         v["flip"]?.takeIf { value -> FlipAnimation.entries.any { it.name == value } }

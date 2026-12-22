@@ -5,10 +5,11 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.radium.inkwell.core.source.BookSourceEngine
+import com.radium.inkwell.core.util.htmlToPlainText
 import com.radium.inkwell.data.db.dao.ChapterDao
 import com.radium.inkwell.data.db.entity.BookEntity
 import com.radium.inkwell.data.db.entity.BookType
-import com.radium.inkwell.data.db.entity.ChapterEntity
+import com.radium.inkwell.data.db.entity.DetailChapter
 import com.radium.inkwell.data.repo.BookRepository
 import com.radium.inkwell.data.repo.BookSourceRepository
 import com.radium.inkwell.data.repo.AutoSourceSwitcher
@@ -22,14 +23,18 @@ import com.radium.inkwell.data.repo.OfflineRange
 import com.radium.inkwell.data.repo.LocalSeriesVolume
 import com.radium.inkwell.ui.components.MessageBus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.map
@@ -43,7 +48,7 @@ data class BookDetailUiState(
     val book: BookEntity? = null,
     /** 区分"还在查库"和"查完了没这本书"：前者转圈，后者给空态 */
     val loaded: Boolean = false,
-    val chapters: List<ChapterEntity> = emptyList(),
+    val chapters: List<DetailChapter> = emptyList(),
     /**
      * 章节表读到了没有。书行是单行查询、通常先回来；几千章的目录要几十到几百毫秒 ——
      * 这段时间拿 emptyList 当真，页面就先闪「共 0 章 / 目录还没加载」，网络书还多一个「重新获取」。
@@ -52,7 +57,28 @@ data class BookDetailUiState(
     /** 正在追更（顶栏转圈、空目录时的「正在获取目录…」） */
     val refreshing: Boolean = false,
     val missingLocalFile: Boolean = false,
+    /** 在 Default 线程预解析的纯文本简介，避免主线程首帧同步调 Jsoup 掉帧。 */
+    val plainIntro: String = "",
+    /** 在 Default 线程预统计的已缓存章数与正序当前章下标，避免主线程 O(N) 扫描数千章目录。 */
+    val cachedCount: Int = 0,
+    val currentChapterPos: Int = -1,
 )
+
+/** 只在简介变化时清洗 HTML。随书行一起发布，避免章节缓存进度反复解析或新书配上旧简介。 */
+internal fun Flow<BookEntity?>.withPlainIntro(
+    parse: (String) -> String = String::htmlToPlainText,
+): Flow<Pair<BookEntity?, String>> = flow {
+    var source: String? = null
+    var plain = ""
+    collect { book ->
+        val intro = book?.intro
+        if (intro != source) {
+            plain = intro?.let(parse).orEmpty()
+            source = intro
+        }
+        emit(book to plain)
+    }
+}
 
 internal sealed interface CoverSelection {
     data class Source(val candidate: CoverCandidate) : CoverSelection
@@ -109,19 +135,30 @@ class BookDetailViewModel(
      */
     val state: StateFlow<BookDetailUiState> = combine(
         // 追更会改 totalChapters / coverPath / intro —— 订阅书行，刷新后 UI 自动跟上
-        bookRepo.observeBook(bookId),
-        chapterDao.observeByBook(bookId).map<List<ChapterEntity>, List<ChapterEntity>?> { it }.onStart { emit(null) },
+        bookRepo.observeBook(bookId).withPlainIntro(),
+        chapterDao.observeDetailChapters(bookId).map<List<DetailChapter>, List<DetailChapter>?> { it }.onStart { emit(null) },
         refreshing,
-    ) { book, chapters, refreshing ->
+    ) { (book, plainIntro), chapters, refreshing ->
+        val chapterList = chapters.orEmpty()
+        val missingLocal = if (book != null && book.type != BookType.NET && book.type != BookType.LOCAL_SERIES) {
+            bookRepo.needsLocalFile(book)
+        } else {
+            false
+        }
         BookDetailUiState(
             book = book,
             loaded = true,
-            chapters = chapters.orEmpty(),
+            chapters = chapterList,
             chaptersLoaded = chapters != null,
             refreshing = refreshing,
-            missingLocalFile = book?.let { bookRepo.needsLocalFile(it) } ?: false,
+            missingLocalFile = missingLocal,
+            plainIntro = plainIntro,
+            cachedCount = if (chapters != null) chapterList.count { it.isCached } else 0,
+            currentChapterPos = if (book != null && book.readAt > 0 && chapters != null) {
+                chapterList.indexOfFirst { it.index == book.readChapterIndex }
+            } else -1,
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BookDetailUiState())
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BookDetailUiState())
 
     val messages = MessageBus()
 
@@ -129,6 +166,18 @@ class BookDetailViewModel(
     internal val coverEditor = _coverEditor.asStateFlow()
     private var coverSearch: Job? = null
     private var coverSearchGeneration = 0
+
+    fun renameBook(name: String?) {
+        viewModelScope.launch {
+            try {
+                bookRepo.renameBook(bookId, name)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                messages.emit(e.message ?: "无法保存书名")
+            }
+        }
+    }
 
     fun openCoverEditor() {
         val book = state.value.book?.takeUnless { it.deleted } ?: return
@@ -313,16 +362,18 @@ class BookDetailViewModel(
     val openReader: SharedFlow<Unit> = _openReader
 
     init {
-        viewModelScope.launch { downloader.restore(bookId) }
+        // 略微让开 350ms 进场滑入窗口再恢复离线任务状态，避免冷进场时与书架退场抢占主线程/IO。
+        viewModelScope.launch {
+            delay(380L)
+            downloader.restore(bookId)
+        }
         // WebDAV 只同步书行、不同步章节表。同步下来的网络书进详情时目录是空的 ——
         // 以前要等进阅读器才补抓，详情页自己却装聋作哑（菜单还写着「目录」）。
         // 进页发现章节表为空就自动追更一次；失败不弹提示打扰，留给空态里的「重新获取」。
         viewModelScope.launch {
-            val book = bookRepo.observeBook(bookId).filterNotNull().first()
-            if (book.type != BookType.NET) return@launch
-            // 直接查库，避开 Flow 首帧还是 emptyList 时误触发
-            if (chapterDao.getByBook(bookId).isNotEmpty()) return@launch
-            refresh(quiet = true)
+            // 复用页面的首次查询，等真实目录到达后再判断是否需要补抓。
+            val initial = state.first { it.book != null && (it.book.type != BookType.NET || it.chaptersLoaded) }
+            if (initial.book?.type == BookType.NET && initial.chapters.isEmpty()) refresh(quiet = true)
         }
     }
 

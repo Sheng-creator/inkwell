@@ -56,7 +56,7 @@ class BookshelfViewModel(
     private val chapterDao: com.radium.inkwell.data.db.dao.ChapterDao,
     private val folderScanner: LocalFolderScanner,
     private val folderLibrary: com.radium.inkwell.data.repo.LocalFolderLibrary,
-    private val rssRepo: com.radium.inkwell.data.repo.RssRepository,
+    private val shelfImporter: com.radium.inkwell.data.repo.LegadoShelfImporter,
 ) : ViewModel() {
 
     // ---------- 追更 ----------
@@ -202,21 +202,6 @@ class BookshelfViewModel(
         private const val REFRESH_CONCURRENCY = 4
     }
 
-    /**
-     * 书架顶栏是否显示「订阅」入口：设置里开着（默认开），**且**至少有一个开着的订阅源 ——
-     * 两样都取预热版并用此刻的值作为初值，避免首帧按钮移位。
-     * 订阅源还没从库里读回来（null）先当没有，宁可晚出现，也别先画出来再消失。
-     */
-    val rssEntryVisible: StateFlow<Boolean> = combine(
-        appPrefs.rssEntryEnabledState,
-        rssRepo.hasEnabledSourceState,
-    ) { on, has -> (on ?: true) && has == true }
-        .stateIn(
-            viewModelScope,
-            SharingStarted.WhileSubscribed(5_000),
-            (appPrefs.rssEntryEnabledState.value ?: true) && rssRepo.hasEnabledSourceState.value == true,
-        )
-
     /** 和首批书一起就绪后再排内容，避免先出现一次默认网格。 */
     val layout = appPrefs.bookshelfLayoutState
     val columns = appPrefs.bookshelfColumnsState
@@ -287,9 +272,9 @@ class BookshelfViewModel(
         ProcessLifecycleOwner.get().lifecycle.removeObserver(collapseHiddenOnBackground)
     }
 
-    /** 查看隐藏书籍要不要先验证身份 */
-    val hiddenRequireAuth: StateFlow<Boolean> = appPrefs.hiddenRequireAuth
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+    /** 首次读到偏好前保持未知，不能把未就绪当成用户关闭了验证。 */
+    val hiddenRequireAuth: StateFlow<Boolean?> = appPrefs.hiddenRequireAuth
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     /**
      * 验证过了才允许进来。
@@ -390,26 +375,30 @@ class BookshelfViewModel(
     private fun shelfIds(): Set<String> = shelf.value.orEmpty().mapTo(HashSet()) { it.id }
 
     /**
-     * 开书那一刻的书架顺序，冻结期间 [content] 照它摆。
+     * 开书那一刻的书架视觉快照，冻结期间 [content] 照它摆。
      *
-     * 书架按「最近读 / 打开」排序，而开书当场就会 markOpened —— 这本书立刻跳到第一位。阅读页的
-     * 退出动画却是缩回「点开它时的位置」（InkwellNavigator.openOrigin）：缩回去的地方已经换成了别的书；
-     * 读满几秒再退出，还会先看见旧顺序、紧接着整架重排一次。冻住顺序，等退出动画播完再放开
-     * （[releaseShelfOrder]），这本书再用 animateItem 滑到最前面 —— 顺带交代了它为什么换了位置。
-     * 冻结期间新冒出来的书排在最后；书本身的增删、改动照常反映。
+     * 书架按「最近读 / 打开」排序，而开书当场就会 markOpened。只冻结 ID 顺序仍会让顶部继续阅读卡片
+     * 和书籍实体在返回动画下方先更新，随后再触发一次网格重排。这里把可见实体、顺序和顶部卡片身份
+     * 一起冻结，等最后一轮返回动画完成后再一次性释放。
      */
-    private val frozenOrder = MutableStateFlow<List<String>?>(null)
+    private val frozenShelf = MutableStateFlow<ShelfVisualSnapshot?>(null)
 
     fun freezeShelfOrder(visibleBooks: List<BookEntity>) {
-        frozenOrder.value = visibleBooks.map { it.id }
+        // 快速连续进出时沿用第一轮快照，避免每次点书都重新改变返回中的视觉状态。
+        if (frozenShelf.value == null) {
+            frozenShelf.value = ShelfVisualSnapshot(
+                books = visibleBooks.toList(),
+                continuingBookId = visibleBooks.firstOrNull { it.lastActiveAt() > 0L }?.id,
+            )
+        }
     }
 
     fun releaseShelfOrder() {
-        frozenOrder.value = null
+        frozenShelf.value = null
     }
 
     internal val content: StateFlow<BookshelfContent?> =
-        combine(shelf, _group, _showHidden, frozenOrder) { list, group, showHidden, frozen ->
+        combine(shelf, _group, _showHidden, frozenShelf) { list, group, showHidden, frozen ->
             list?.let { bookshelfContent(it, group, showHidden, frozen) }
         }
             .flowOn(Dispatchers.Default)
@@ -489,17 +478,13 @@ class BookshelfViewModel(
         }
     }
 
-    fun assignGroupSelected(group: String) {
-        val ids = _selected.value
+    fun editGroups(bookId: String?, changes: Map<String, Boolean>) {
+        val ids = if (bookId == null) _selected.value else setOf(bookId)
         if (ids.isEmpty()) return
         viewModelScope.launch {
-            val name = group.trim()
-            bookRepo.setGroupAll(ids, name)
-            clearSelection()
-            messages.emit(
-                if (name.isBlank()) "已移出分组 ${ids.size} 本"
-                else "已归入「$name」${ids.size} 本"
-            )
+            bookRepo.editGroups(ids, changes)
+            if (bookId == null) clearSelection()
+            messages.emit("已更新 ${ids.size} 本书的分组")
         }
     }
 
@@ -518,31 +503,35 @@ class BookshelfViewModel(
 
     // ---- 单本操作（长按菜单） ----
 
-    fun removeBooks(ids: List<String>, clearFiles: Boolean) {
-        UsageLog.event("bookshelf.remove", "count" to ids.size, "clear_files" to clearFiles)
+    fun removeBooks(ids: List<String>, clearFiles: Boolean, deleteCompletely: Boolean = false) {
+        UsageLog.event(
+            "bookshelf.remove",
+            "count" to ids.size,
+            "clear_files" to clearFiles,
+            "delete_completely" to deleteCompletely,
+        )
         if (ids.isEmpty()) return
         viewModelScope.launch {
             try {
-                bookRepo.removeFromShelf(ids, clearFiles)
-                clearSelection()
-                messages.emit("已移出书架${if (ids.size > 1) " ${ids.size} 本" else ""}，阅读记录已保留")
+                if (deleteCompletely) {
+                    bookRepo.deleteBooks(ids)
+                    clearSelection()
+                    messages.emit("已彻底删除${if (ids.size > 1) " ${ids.size} 本" else ""}")
+                } else {
+                    bookRepo.removeFromShelf(ids, clearFiles)
+                    clearSelection()
+                    messages.emit("已移出书架${if (ids.size > 1) " ${ids.size} 本" else ""}，阅读记录已保留")
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                messages.emit("移出书架或清理文件失败：${e.message ?: "请重试"}")
+                messages.emit("${if (deleteCompletely) "彻底删除" else "移出书架或清理文件"}失败：${e.message ?: "请重试"}")
             }
         }
     }
 
     fun deleteBook(id: String) {
         viewModelScope.launch { bookRepo.deleteBook(id) }
-    }
-
-    fun assignGroup(bookId: String, group: String) {
-        viewModelScope.launch {
-            bookRepo.setGroup(bookId, group.trim())
-            messages.emit(if (group.isBlank()) "已移出分组" else "已归入「${group.trim()}」")
-        }
     }
 
     fun setHidden(bookId: String, hidden: Boolean) {
@@ -559,6 +548,7 @@ class BookshelfViewModel(
 
     private val _importing = MutableStateFlow(false)
     val importing: StateFlow<Boolean> = _importing.asStateFlow()
+    internal val migration = ShelfMigration(viewModelScope, shelfImporter, _importing)
 
     fun importBooks(uris: List<Uri>) {
         UsageLog.event("bookshelf.import.request", "count" to uris.size)

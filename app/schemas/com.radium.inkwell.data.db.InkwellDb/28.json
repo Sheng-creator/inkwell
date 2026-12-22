@@ -2,11 +2,11 @@
   "formatVersion": 1,
   "database": {
     "version": 28,
-    "identityHash": "e35cbc4069afee6ade878f4e0c11ff7a",
+    "identityHash": "1cac3d1c53e55a6b4bfb27e9f27d0aaf",
     "entities": [
       {
         "tableName": "book",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `type` INTEGER NOT NULL, `title` TEXT NOT NULL, `author` TEXT NOT NULL, `coverPath` TEXT, `intro` TEXT, `localPath` TEXT, `localFileHash` TEXT, `sourceId` TEXT, `bookUrl` TEXT, `tocUrl` TEXT, `latestChapterTitle` TEXT, `totalChapters` INTEGER NOT NULL, `readChapterIndex` INTEGER NOT NULL, `readCharOffset` INTEGER NOT NULL, `readAt` INTEGER NOT NULL, `openedAt` INTEGER NOT NULL, `addedAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `variable` TEXT NOT NULL, `groupName` TEXT NOT NULL, `hidden` INTEGER NOT NULL, `newChapterCount` INTEGER NOT NULL, `deleted` INTEGER NOT NULL, `inShelf` INTEGER NOT NULL, `removedFromShelf` INTEGER NOT NULL, `nativeChapterUrl` TEXT, `nativeTextHash` TEXT, `customCoverPath` TEXT, PRIMARY KEY(`id`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `type` INTEGER NOT NULL, `title` TEXT NOT NULL, `author` TEXT NOT NULL, `coverPath` TEXT, `intro` TEXT, `localPath` TEXT, `localFileHash` TEXT, `sourceId` TEXT, `bookUrl` TEXT, `tocUrl` TEXT, `latestChapterTitle` TEXT, `totalChapters` INTEGER NOT NULL, `readChapterIndex` INTEGER NOT NULL, `readCharOffset` INTEGER NOT NULL, `readAt` INTEGER NOT NULL, `openedAt` INTEGER NOT NULL, `addedAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `variable` TEXT NOT NULL, `groupName` TEXT NOT NULL, `hidden` INTEGER NOT NULL, `newChapterCount` INTEGER NOT NULL, `deleted` INTEGER NOT NULL, `inShelf` INTEGER NOT NULL, `removedFromShelf` INTEGER NOT NULL, `nativeChapterUrl` TEXT, `nativeTextHash` TEXT, `customCoverPath` TEXT, `customTitle` TEXT, PRIMARY KEY(`id`))",
         "fields": [
           {
             "fieldPath": "id",
@@ -169,6 +169,11 @@
           {
             "fieldPath": "customCoverPath",
             "columnName": "customCoverPath",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "customTitle",
+            "columnName": "customTitle",
             "affinity": "TEXT"
           }
         ],
@@ -788,88 +793,11 @@
             "ruleHash"
           ]
         }
-      },
-      {
-        "tableName": "bookmarks",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `bookId` TEXT NOT NULL, `chapterIndex` INTEGER NOT NULL, `charOffset` INTEGER NOT NULL, `chapterTitle` TEXT NOT NULL, `excerpt` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `deletedAt` INTEGER, PRIMARY KEY(`id`))",
-        "fields": [
-          {
-            "fieldPath": "id",
-            "columnName": "id",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "bookId",
-            "columnName": "bookId",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "chapterIndex",
-            "columnName": "chapterIndex",
-            "affinity": "INTEGER",
-            "notNull": true
-          },
-          {
-            "fieldPath": "charOffset",
-            "columnName": "charOffset",
-            "affinity": "INTEGER",
-            "notNull": true
-          },
-          {
-            "fieldPath": "chapterTitle",
-            "columnName": "chapterTitle",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "excerpt",
-            "columnName": "excerpt",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "createdAt",
-            "columnName": "createdAt",
-            "affinity": "INTEGER",
-            "notNull": true
-          },
-          {
-            "fieldPath": "updatedAt",
-            "columnName": "updatedAt",
-            "affinity": "INTEGER",
-            "notNull": true
-          },
-          {
-            "fieldPath": "deletedAt",
-            "columnName": "deletedAt",
-            "affinity": "INTEGER",
-            "notNull": false
-          }
-        ],
-        "primaryKey": {
-          "autoGenerate": false,
-          "columnNames": [
-            "id"
-          ]
-        },
-        "indices": [
-          {
-            "name": "idx_bookmarks_bookId",
-            "unique": false,
-            "columnNames": [
-              "bookId"
-            ],
-            "orders": [],
-            "createSql": "CREATE INDEX IF NOT EXISTS `idx_bookmarks_bookId` ON `${TABLE_NAME}` (`bookId`)"
-          }
-        ]
       }
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'e35cbc4069afee6ade878f4e0c11ff7a')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '1cac3d1c53e55a6b4bfb27e9f27d0aaf')"
     ]
   }
 }

@@ -3,28 +3,31 @@ package com.radium.inkwell.data.db.entity
 import androidx.room3.Entity
 import androidx.room3.Index
 import androidx.room3.PrimaryKey
+import java.util.UUID
 
 /**
- * 书签。位置存 (章, 章内字符偏移)，与阅读进度同一套坐标 —— 存页码会被改字号毁掉。
- * （beta.26 有过一版同名功能，撤了；这次重新落库。）
- *
- * [deletedAt] 是软删除墓碑（删除时刻，null = 未删）：删书签只打标记不删行，
- * 为将来的多端同步 LWW 预留 —— 合并时得有东西跟远端的旧副本比，光删行的话
- * 远端那份会被当成「别的设备新加的」补回来（同 [BookEntity.deleted] 的教训）。
+ * 本机书签。位置使用章内原文偏移，选段为 `[charOffset, endOffset)`，页书签两端相等。
+ * 网络书的目录可能重排，也可能多章共用一个地址，所以同时保留地址、章名和原序号。
  */
 @Entity(
-    tableName = "bookmarks",
-    indices = [Index(value = ["bookId"], name = "idx_bookmarks_bookId")],
+    tableName = "bookmark",
+    indices = [
+        Index(value = ["bookId", "createdAt"]),
+        Index(
+            value = ["bookId", "chapterIndex", "chapterUrl", "charOffset", "endOffset"],
+            name = "index_bookmark_anchor",
+            unique = true,
+        ),
+    ],
 )
 data class BookmarkEntity(
-    @PrimaryKey val id: String,
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val bookId: String,
     val chapterIndex: Int,
-    val charOffset: Int,
+    val chapterUrl: String,
     val chapterTitle: String,
-    /** 书签位置前后的正文摘录，列表里认位置用；当时取不到正文（还没排版完等）就为空串 */
+    val charOffset: Int,
+    val endOffset: Int,
     val excerpt: String,
-    val createdAt: Long,
-    val updatedAt: Long,
-    val deletedAt: Long? = null,
+    val createdAt: Long = System.currentTimeMillis(),
 )

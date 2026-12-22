@@ -9,20 +9,18 @@ import com.radium.inkwell.core.webdav.BackupMerger
 import com.radium.inkwell.core.webdav.BackupNote
 import com.radium.inkwell.core.webdav.BackupPayload
 import com.radium.inkwell.core.webdav.BackupReplaceRule
-import com.radium.inkwell.core.webdav.BackupRssSource
 import com.radium.inkwell.core.webdav.BackupSource
-import com.radium.inkwell.core.webdav.mergeBackupRssSource
+import com.radium.inkwell.core.webdav.clearDeletedProgress
 import com.radium.inkwell.data.db.InkwellDb
 import com.radium.inkwell.data.db.dao.BookDao
 import com.radium.inkwell.data.db.dao.BookSourceDao
-import com.radium.inkwell.data.db.dao.BookmarkDao
+import com.radium.inkwell.data.db.dao.SyncBookmarkDao
 import com.radium.inkwell.data.db.dao.ChapterDao
 import com.radium.inkwell.data.db.dao.NoteDao
-import com.radium.inkwell.data.db.dao.RssSourceDao
 import com.radium.inkwell.data.db.entity.BookEntity
 import com.radium.inkwell.data.db.entity.BookSourceEntity
 import com.radium.inkwell.data.db.entity.BookType
-import com.radium.inkwell.data.db.entity.BookmarkEntity
+import com.radium.inkwell.data.db.entity.SyncBookmarkEntity
 import com.radium.inkwell.data.db.entity.NoteEntity
 import com.radium.inkwell.data.db.entity.ReplaceRuleEntity
 import com.radium.inkwell.data.prefs.AppPrefs
@@ -50,8 +48,7 @@ class LegacyBackupStore(
     private val bookDao: BookDao,
     private val chapterDao: ChapterDao,
     private val sourceDao: BookSourceDao,
-    private val rssDao: RssSourceDao,
-    private val bookmarkDao: BookmarkDao,
+    private val bookmarkDao: SyncBookmarkDao,
     private val noteDao: NoteDao,
     private val cache: ChapterContentCache,
     private val readerPrefs: ReaderPrefs,
@@ -87,7 +84,7 @@ class LegacyBackupStore(
      */
     suspend fun localChangeAt(): Long = maxOf(
         maxOf(bookDao.lastChangeAt(), sourceDao.lastChangeAt()),
-        maxOf(replaceRules.lastChangeAt(), rssDao.lastChangeAt()),
+        replaceRules.lastChangeAt(),
         maxOf(bookmarkDao.lastChangeAt(), noteDao.lastChangeAt()),
         maxOf(appPrefs.updatedAt(), readerPrefs.updatedAt()),
         readingStats.lastChangeAt(),
@@ -106,24 +103,7 @@ class LegacyBackupStore(
             // 墓碑仍要带走（inShelf 可能是 false —— 删过又试读过），合并靠它表达「删过」。
             books = allBooks.filter {
                 it.id !in nativeBookIds && it.type != BookType.LOCAL_SERIES && (it.inShelf || it.deleted || it.removedFromShelf)
-            }.map { b ->
-                BackupBook(
-                    id = b.id, type = b.type, title = b.title, author = b.author,
-                    intro = b.intro,
-                    // coverPath 这个列名对两类书是两种东西：网络书存的是远程 URL（跨设备可用），
-                    // 本地书存的是本机绝对路径（换设备就是死路径）。只把前者带走。
-                    coverUrl = b.coverPath?.takeIf { b.type == BookType.NET },
-                    localFileHash = b.localFileHash?.takeIf { b.type != BookType.NET },
-                    sourceId = b.sourceId, bookUrl = b.bookUrl, tocUrl = b.tocUrl,
-                    totalChapters = b.totalChapters,
-                    readChapterIndex = b.readChapterIndex, readCharOffset = b.readCharOffset,
-                    readAt = b.readAt, addedAt = b.addedAt, updatedAt = b.updatedAt,
-                    groupName = b.groupName,
-                    hidden = b.hidden,
-                    deleted = b.deleted,
-                    removedFromShelf = b.removedFromShelf,
-                )
-            },
+            }.map { it.toBackupBook() },
             // 逐条取完整行：SELECT * 全表会把大 JSON 塞进 CursorWindow（~2MB）直接闪退。
             // 单行超大读不出来就跳过这一条（远端那份照旧留在合并结果里）；取消照常往外抛
             sources = sourceDao.getAllIdsIncludingDeleted().filterNot { it.startsWith(NATIVE_SOURCE_ID_PREFIX) }.mapNotNull { id ->
@@ -151,7 +131,6 @@ class LegacyBackupStore(
                     simplifiedPattern = r.pattern.takeIf { r.matchSimplified },
                 )
             },
-            rssSources = rssDao.getAll().map { it.toBackupRssSource() },
             readerSettings = readerSettings.copy(bookLayouts = readerSettings.bookLayouts.filterKeys { it !in nativeBookIds }),
             appSettings = appPrefs.exportForBackup(),
             readingStats = readingStats.exportForBackup().filterNot { it.bookId in nativeBookIds },
@@ -189,12 +168,6 @@ class LegacyBackupStore(
                 // 快照后用户刚禁用、编辑或删除的规则不能被旧合并结果盖掉。
                 applySyncedRule(replaceRules.getById(r.id), r)?.let {
                     replaceRules.upsertAll(listOf(it))
-                    n++
-                }
-            }
-            merged.changedRssSources.forEach { r ->
-                applySyncedRss(rssDao.getById(r.id), r)?.let {
-                    rssDao.upsertAll(listOf(it))
                     n++
                 }
             }
@@ -247,7 +220,10 @@ class LegacyBackupStore(
             if (existing != null) {
                 // 拿事务里的最新行裁决：本地在拍快照之后又改过（时间戳已经比合并结果新），那一块就保留本地的
                 val synced = applySyncedBook(existing, b)
-                if (synced.deletedRemotely) remotelyDeleted += existing
+                if (synced.deletedRemotely) {
+                    remotelyDeleted += existing
+                    db.bookmarkDao().deleteByBook(b.id)
+                }
                 if (synced.sourceChanged || synced.deletedRemotely) chapterDao.deleteByBook(b.id)
                 // 一个字段都没变就别写：整表 Flow 白重发一轮，还会把这条算进「合并了 N 项」
                 if (synced.entity != existing) {
@@ -256,24 +232,7 @@ class LegacyBackupStore(
                 }
             } else {
                 // 远端新增：本地占位（本地书缺文件时详情页提示重新导入；网络书可直接读）
-                bookDao.upsert(
-                    BookEntity(
-                        id = b.id, type = b.type, title = b.title, author = b.author,
-                        intro = b.intro, localPath = null, coverPath = remoteCover(b),
-                        localFileHash = b.localFileHash?.takeIf { b.type != BookType.NET },
-                        sourceId = b.sourceId, bookUrl = b.bookUrl, tocUrl = b.tocUrl,
-                        totalChapters = b.totalChapters,
-                        readChapterIndex = b.readChapterIndex, readCharOffset = b.readCharOffset,
-                        readAt = b.readAt,
-                        addedAt = if (b.addedAt > 0) b.addedAt else System.currentTimeMillis(),
-                        updatedAt = b.updatedAt,
-                        groupName = b.groupName, hidden = b.hidden,
-                        // 墓碑也要落地：别把别的设备删掉的书当成新书插回来
-                        deleted = b.deleted,
-                        inShelf = !b.deleted && !b.removedFromShelf,
-                        removedFromShelf = b.removedFromShelf,
-                    )
-                )
+                bookDao.upsert(b.toSyncedBook())
                 applied++
             }
         }
@@ -311,13 +270,13 @@ class LegacyBackupStore(
     }.getOrDefault(false)
 }
 
-private fun BookmarkEntity.toBackupBookmark() = BackupBookmark(
+private fun SyncBookmarkEntity.toBackupBookmark() = BackupBookmark(
     id = id, bookId = bookId, chapterIndex = chapterIndex, charOffset = charOffset,
     chapterTitle = chapterTitle, excerpt = excerpt, createdAt = createdAt,
     updatedAt = updatedAt, deletedAt = deletedAt,
 )
 
-private fun BackupBookmark.toBookmarkEntity() = BookmarkEntity(
+private fun BackupBookmark.toBookmarkEntity() = SyncBookmarkEntity(
     id = id, bookId = bookId, chapterIndex = chapterIndex, charOffset = charOffset,
     chapterTitle = chapterTitle, excerpt = excerpt, createdAt = createdAt,
     updatedAt = updatedAt, deletedAt = deletedAt,
@@ -372,7 +331,9 @@ internal fun applySyncedBook(existing: BookEntity, b: BackupBook): SyncedBook {
     val sameSource = existing.sourceId == b.sourceId && existing.bookUrl == b.bookUrl
     // 书源身份跟进度绑在一起裁：章号只在记下它的那个源的目录里有意义，不能拿 A 源的章号配 B 源的目录。
     // 两边源不同时 readAt 新的一边整体胜出，打平随元数据（理由见 BackupMerger.mergeBook）
-    val takePosition = if (sameSource) {
+    val takePosition = if (existing.deleted || b.deleted) {
+        takeMeta
+    } else if (sameSource) {
         b.readAt > existing.readAt
     } else {
         b.readAt > existing.readAt || (b.readAt == existing.readAt && takeMeta)
@@ -383,7 +344,7 @@ internal fun applySyncedBook(existing: BookEntity, b: BackupBook): SyncedBook {
     val identityFromRemote = if (sameSource) takeMeta else takePosition
 
     val meta = if (takeMeta) {
-        existing.copy(
+        existing.clearDeletedProgress().copy(
             title = b.title, author = b.author, intro = b.intro,
             updatedAt = b.updatedAt,
             groupName = b.groupName, hidden = b.hidden,
@@ -404,6 +365,7 @@ internal fun applySyncedBook(existing: BookEntity, b: BackupBook): SyncedBook {
         // 而远端对本地书永远给 null —— 拿 null 盖上去等于把封面弄丢。
         coverPath = existing.coverPath ?: remoteCover(b),
         customCoverPath = existing.customCoverPath.takeUnless { meta.deleted },
+        customTitle = existing.customTitle.takeUnless { meta.deleted },
         localFileHash = existing.localFileHash ?: b.localFileHash?.takeIf { existing.type != BookType.NET },
         totalChapters = when {
             sameSource -> maxOf(existing.totalChapters, b.totalChapters)
@@ -416,8 +378,10 @@ internal fun applySyncedBook(existing: BookEntity, b: BackupBook): SyncedBook {
         readCharOffset = if (takePosition) b.readCharOffset else existing.readCharOffset,
         readAt = if (takePosition) b.readAt else existing.readAt,
         nativeChapterUrl = existing.nativeChapterUrl.takeUnless { takePosition },
+        pendingChapterTitle = if (takePosition) b.pendingChapterTitle.takeIf { b.type == BookType.NET }
+            else existing.pendingChapterTitle,
         nativeTextHash = existing.nativeTextHash.takeUnless { takePosition },
-    )
+    ).clearDeletedProgress()
     return SyncedBook(entity, sourceChanged, deletedRemotely)
 }
 
@@ -440,23 +404,33 @@ internal fun applySyncedRule(existing: ReplaceRuleEntity?, r: BackupReplaceRule)
     )
 }
 
-/** 旧备份未携带的附属字段保留本地，显式空值则按远端更新。 */
-internal fun applySyncedRss(
-    existing: com.radium.inkwell.data.db.entity.RssSourceEntity?, r: BackupRssSource,
-): com.radium.inkwell.data.db.entity.RssSourceEntity? {
-    if (existing != null && existing.updatedAt > r.updatedAt) return null
-    val incoming = if (existing == null) r else mergeBackupRssSource(existing.toBackupRssSource(), r)
-    val base = existing ?: com.radium.inkwell.data.db.entity.RssSourceEntity(id = r.id, name = r.name, json = r.json)
-    return base.copy(
-        name = incoming.name, enabled = incoming.enabled, json = incoming.json, sourceJson = incoming.sourceJson,
-        updatedAt = incoming.updatedAt, deleted = incoming.deleted,
-        groupName = incoming.groupName ?: base.groupName, sortOrder = incoming.sortOrder ?: base.sortOrder,
-        icon = incoming.icon ?: base.icon, converterVersion = incoming.converterVersion ?: base.converterVersion,
-    ).takeUnless { it == existing }
-}
+internal fun BookEntity.toBackupBook() = BackupBook(
+    id = id, type = type, title = title, author = author, intro = intro,
+    // coverPath 这个列名对两类书是两种东西：网络书存的是远程 URL（跨设备可用），
+    // 本地书存的是本机绝对路径（换设备就是死路径）。只把前者带走。
+    coverUrl = coverPath?.takeIf { type == BookType.NET },
+    localFileHash = localFileHash?.takeIf { type != BookType.NET },
+    sourceId = sourceId, bookUrl = bookUrl, tocUrl = tocUrl,
+    totalChapters = totalChapters,
+    readChapterIndex = readChapterIndex, readCharOffset = readCharOffset,
+    readAt = readAt,
+    pendingChapterTitle = pendingChapterTitle.takeIf { type == BookType.NET },
+    addedAt = addedAt, updatedAt = updatedAt,
+    groupName = groupName,
+    hidden = hidden,
+    deleted = deleted,
+    removedFromShelf = removedFromShelf,
+).clearDeletedProgress()
 
-private fun com.radium.inkwell.data.db.entity.RssSourceEntity.toBackupRssSource() = BackupRssSource(
-    id = id, name = name, enabled = enabled, json = json, sourceJson = sourceJson,
-    updatedAt = updatedAt, deleted = deleted, groupName = groupName, sortOrder = sortOrder,
-    icon = icon, converterVersion = converterVersion,
-)
+/** 远端首次同步到本机的书行。墓碑也要落地，避免下次同步恢复已删除的书。 */
+internal fun BackupBook.toSyncedBook() = BookEntity(
+    id = id, type = type, title = title, author = author,
+    intro = intro, coverPath = remoteCover(this),
+    localFileHash = localFileHash?.takeIf { type != BookType.NET },
+    sourceId = sourceId, bookUrl = bookUrl, tocUrl = tocUrl, totalChapters = totalChapters,
+    readChapterIndex = readChapterIndex, readCharOffset = readCharOffset, readAt = readAt,
+    pendingChapterTitle = pendingChapterTitle.takeIf { type == BookType.NET },
+    addedAt = if (addedAt > 0) addedAt else System.currentTimeMillis(), updatedAt = updatedAt,
+    groupName = groupName, hidden = hidden,
+    deleted = deleted, inShelf = !deleted && !removedFromShelf, removedFromShelf = removedFromShelf,
+).clearDeletedProgress()

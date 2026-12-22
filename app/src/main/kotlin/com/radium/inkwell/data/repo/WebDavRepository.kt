@@ -19,6 +19,7 @@ import com.radium.inkwell.core.webdav.NativeBackupMissing
 import com.radium.inkwell.core.webdav.NativeBackupSync
 import com.radium.inkwell.core.webdav.NativeReadingAnchor
 import com.radium.inkwell.core.webdav.NativeResolution
+import com.radium.inkwell.core.webdav.clearDeletedProgress
 import com.radium.inkwell.core.webdav.nativeTextHash
 import androidx.room3.withWriteTransaction
 import com.radium.inkwell.data.db.InkwellDb
@@ -252,7 +253,9 @@ class WebDavRepository(
     }
 
     internal suspend fun nativeAnchor(book: BookEntity): NativeReadingAnchor? = withContext(Dispatchers.IO) {
-        if (book.readAt <= 0 || book.sourceId?.startsWith(NATIVE_SOURCE_ID_PREFIX) != true) return@withContext null
+        if (book.pendingChapterTitle != null || book.readAt <= 0 ||
+            book.sourceId?.startsWith(NATIVE_SOURCE_ID_PREFIX) != true
+        ) return@withContext null
         book.nativeChapterUrl?.let { return@withContext NativeReadingAnchor(it, book.nativeTextHash) }
         val synced = try {
             localAnchorBase()?.books?.firstOrNull {
@@ -264,7 +267,9 @@ class WebDavRepository(
         } catch (_: Exception) {
             null
         }
-        if (synced == null) null else synced.anchor ?: NativeReadingAnchor("")
+        // 基线也包含本机刚迁入、从未取过目录的书，缺少 URL 时仍由迁入章名定位。
+        // 真正接收的无 URL 进度由 applyNativeBackup 在书行中显式记录空串。
+        synced?.anchor
     }
 
     private suspend fun localAnchorBase(): NativeBackup? {
@@ -287,7 +292,7 @@ class WebDavRepository(
                 (it.inShelf || it.deleted || it.removedFromShelf)
         }.map { entry ->
             val book = entry.toBackupBook()
-            if (!includeAnchors) return@map NativeBackupBook(book)
+            if (!includeAnchors || book.deleted || book.pendingChapterTitle != null) return@map NativeBackupBook(book)
             val old = oldBooks[book.id]?.takeIf { it.book.readAt == book.readAt && it.book.sourceId == book.sourceId &&
                 it.book.bookUrl == book.bookUrl && it.book.readCharOffset == book.readCharOffset }
             val chapter = chapterDao.get(book.id, book.readChapterIndex)
@@ -295,7 +300,7 @@ class WebDavRepository(
                 book.readAt <= 0 -> null
                 entry.nativeChapterUrl != null -> entry.nativeChapterUrl.takeIf { it.isNotEmpty() }
                     ?.let { NativeReadingAnchor(it, entry.nativeTextHash) }
-                old != null -> old.anchor
+                old?.anchor != null -> old.anchor
                 else -> chapter?.url?.let {
                     val hash = if (replaceRules.purifyForBook(book.id).isEmpty()) {
                         cache.readEntry(book.id, it)?.takeIf { cached -> cached.lossless }?.content?.elements
@@ -349,29 +354,38 @@ class WebDavRepository(
                 }
                 val sameBinding = existing != null && existing.sourceId == book.sourceId && existing.bookUrl == book.bookUrl
                 val beforeRecord = books[book.id]
-                val keepAnchor = sameBinding && beforeRecord?.anchor == record.anchor &&
+                val keepAnchor = sameBinding && !existing.deleted && beforeRecord?.anchor == record.anchor &&
                     existing.readAt == book.readAt && existing.readChapterIndex == book.readChapterIndex &&
-                    existing.readCharOffset == book.readCharOffset
-                if (existing != null && !sameBinding) invalidate += book.id
-                if (book.deleted) existing?.customCoverPath?.let(deletedCovers::add)
+                    existing.readCharOffset == book.readCharOffset && existing.pendingChapterTitle == book.pendingChapterTitle
+                if (existing != null && (!sameBinding || book.deleted)) invalidate += book.id
+                if (book.deleted) {
+                    existing?.customCoverPath?.let(deletedCovers::add)
+                    if (existing?.deleted == false) db.bookmarkDao().deleteByBook(book.id)
+                }
                 // The directory address is derived locally for an existing binding. A later sync must not
                 // restore an obsolete remote address while refresh is pending or after it has succeeded.
                 val tocUrl = if (sameBinding) existing.tocUrl else book.tocUrl
-                val updated = (existing ?: BookEntity(id = book.id, type = BookType.NET, title = book.title,
+                val updated = (existing?.clearDeletedProgress() ?: BookEntity(id = book.id, type = BookType.NET, title = book.title,
                     addedAt = book.addedAt, updatedAt = book.updatedAt)).copy(
                     title = book.title, author = book.author, intro = book.intro, coverPath = book.coverUrl,
                     customCoverPath = existing?.customCoverPath.takeUnless { book.deleted },
+                    customTitle = existing?.customTitle.takeUnless { book.deleted },
                     sourceId = book.sourceId, bookUrl = book.bookUrl, tocUrl = tocUrl,
                     totalChapters = book.totalChapters, readChapterIndex = book.readChapterIndex,
                     readCharOffset = book.readCharOffset, readAt = book.readAt, addedAt = book.addedAt,
-                    nativeChapterUrl = if (keepAnchor) existing.nativeChapterUrl
-                        else record.anchor?.chapterUrl.orEmpty().takeIf { book.readAt > 0 },
+                    pendingChapterTitle = book.pendingChapterTitle.takeIf { record.anchor == null },
+                    // 迁入的章名等待首刷目录对齐。此时写入空 URL 会绕过按章名匹配。
+                    nativeChapterUrl = when {
+                        record.anchor == null && book.pendingChapterTitle != null -> null
+                        keepAnchor -> existing.nativeChapterUrl
+                        else -> record.anchor?.chapterUrl.orEmpty().takeIf { book.readAt > 0 }
+                    },
                     nativeTextHash = if (keepAnchor) existing.nativeTextHash
                         else record.anchor?.textHash?.takeIf { book.readAt > 0 },
                     updatedAt = book.updatedAt, groupName = book.groupName, hidden = book.hidden,
                     deleted = book.deleted, removedFromShelf = book.removedFromShelf,
                     inShelf = !book.deleted && !book.removedFromShelf,
-                )
+                ).clearDeletedProgress()
                 if (updated != existing) bookDao.upsert(updated)
             }
             changedRules.forEach { bookDao.invalidateTocForSource(it) }
@@ -419,12 +433,13 @@ private fun BookSourceEntity.toBackupSource() = BackupSource(
     sortOrder = sortOrder, groupName = groupName, deleted = deleted,
 )
 
-private fun BookEntity.toBackupBook() = BackupBook(
+internal fun BookEntity.toBackupBook() = BackupBook(
     id = id, type = type, title = title, author = author, intro = intro,
     coverUrl = coverPath?.takeIf { type == BookType.NET },
     localFileHash = localFileHash?.takeIf { type != BookType.NET },
     sourceId = sourceId, bookUrl = bookUrl, tocUrl = tocUrl, totalChapters = totalChapters,
     readChapterIndex = readChapterIndex, readCharOffset = readCharOffset, readAt = readAt,
+    pendingChapterTitle = pendingChapterTitle.takeIf { type == BookType.NET },
     addedAt = addedAt, updatedAt = updatedAt, groupName = groupName, hidden = hidden,
     deleted = deleted, removedFromShelf = removedFromShelf,
 )

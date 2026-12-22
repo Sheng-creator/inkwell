@@ -25,14 +25,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.DpSize
 import coil3.compose.AsyncImagePainter
+import com.radium.inkwell.ui.nav.CoverAnchor
 import com.radium.inkwell.util.UsageLog
 import com.radium.inkwell.ui.theme.AppTheme
 import androidx.compose.ui.layout.onPlaced
@@ -43,10 +42,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import com.radium.inkwell.data.db.entity.BookEntity
 import com.radium.inkwell.ui.components.AppIcons
 import com.radium.inkwell.ui.components.BookCover
+import com.radium.inkwell.ui.components.CoverDisplay
 import com.radium.inkwell.ui.components.CoverGlassCard
 import com.radium.inkwell.ui.components.Dimens
 import com.radium.inkwell.ui.components.ReadingProgressMeter
 import com.radium.inkwell.ui.components.compactWhitespace
+import com.radium.inkwell.ui.components.coverDisplay
 import com.radium.inkwell.ui.components.formatRelativeTime
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
@@ -76,33 +77,47 @@ import com.radium.inkwell.ui.components.tiltOnPress
 internal fun ContinueReadingCard(
     book: BookEntity,
     loadChapterTitle: suspend (String, Int) -> String?,
-    onClick: (Rect?) -> Unit,
+    onClick: (CoverAnchor) -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
+    hiddenAnchor: CoverAnchor? = null,
 ) {
-    val cover = remember { CoverAnchor() }
+    val cover = remember(book.id, book.displayCoverPath) { CoverAnchor() }
     val progress = book.readingProgress()
     val author = book.author.compactWhitespace().replaceFirst(AUTHOR_PREFIX, "")
     val latestChapter = book.latestChapterTitle
         ?.compactWhitespace()
-        ?.takeIf { book.newChapterCount > 0 && it.isNotEmpty() }
+        ?.takeIf { it.isNotEmpty() }
     // 按下时整张玻璃卡朝按住的那个角倾一下（见 tiltOnPress）：反馈挂在卡片外层，点击在里面那行，共用这一个源
     val press = remember { MutableInteractionSource() }
-    var artwork by remember(book.id, book.displayCoverPath) { mutableStateOf<Painter?>(null) }
+    var artwork by remember(book.id, book.displayCoverPath) { mutableStateOf<AsyncImagePainter.State?>(null) }
+    val image = artwork as? AsyncImagePainter.State.Success
     val coverStarted = remember(book.id, book.displayCoverPath) { SystemClock.elapsedRealtime() }
     CoverGlassCard(
-        coverTitle = book.title,
-        coverModel = book.displayCoverPath,
+        coverTitle = book.displayTitle,
+        coverModel = book.displayCoverPath.takeUnless { artwork is AsyncImagePainter.State.Error },
         modifier = modifier.fillMaxWidth().tiltOnPress(press),
-        tiltHighlight = true,
+        // 只有真正显示封面且页面稳态停留时才订阅倾斜传感器；退场滑出时立即暂停，避免拖累进页 120Hz 帧率。
+        tiltHighlight = image != null && com.radium.inkwell.ui.components.LocalPageSettled.current,
         coverBackdrop = {
             key(book.id, book.displayCoverPath) {
-                val alpha by animateFloatAsState(
-                    if (artwork == null) 0f else 1f,
-                    AppTheme.motionScheme.defaultEffectsSpec(), label = "shelfCoverBackdrop",
+                // 和前景缩略图共用显示策略，侧滑回书架命中缓存时不再逐帧淡入、重画整块玻璃。
+                val display = coverDisplay(
+                    shelfThumbnail = true,
+                    hasModel = book.displayCoverPath != null,
+                    source = image?.result?.dataSource,
                 )
-                artwork?.let { painter ->
-                    Image(painter, null, Modifier.fillMaxSize().graphicsLayer { this.alpha = alpha }, contentScale = ContentScale.Crop)
+                val background = if (display == CoverDisplay.DIRECT) {
+                    Modifier.fillMaxSize()
+                } else {
+                    val alpha by animateFloatAsState(
+                        if (image == null) 0f else 1f,
+                        AppTheme.motionScheme.defaultEffectsSpec(), label = "shelfCoverBackdrop",
+                    )
+                    Modifier.fillMaxSize().graphicsLayer { this.alpha = alpha }
+                }
+                if (image != null) {
+                    Image(image.painter, null, background, contentScale = ContentScale.Crop)
                 }
             }
         },
@@ -117,15 +132,19 @@ internal fun ContinueReadingCard(
                     interactionSource = press,
                     indication = LocalIndication.current,
                     role = Role.Button,
-                    onClick = { onClick(cover.boundsInWindow()) },
+                    onClick = { onClick(cover) },
                     onLongClick = onLongClick,
                 )
                 .padding(Dimens.gapL),
             horizontalArrangement = Arrangement.spacedBy(Dimens.gapL),
         ) {
-            Box(Modifier.size(Dimens.coverDetailWidth, Dimens.coverDetailHeight)) {
+            Box(
+                Modifier
+                    .size(Dimens.coverDetailWidth, Dimens.coverDetailHeight)
+                    .graphicsLayer { alpha = if (hiddenAnchor === cover) 0f else 1f },
+            ) {
                 BookCover(
-                    title = book.title,
+                    title = book.displayTitle,
                     coverModel = book.displayCoverPath,
                     modifier = Modifier
                         .matchParentSize()
@@ -135,7 +154,8 @@ internal fun ContinueReadingCard(
                     fixedSize = DpSize(Dimens.coverDetailWidth, Dimens.coverDetailHeight),
                     onCoverResult = { state ->
                         val success = state as? AsyncImagePainter.State.Success
-                        artwork = success?.painter
+                        artwork = state
+                        cover.coverImage = success?.result?.image
                         UsageLog.event("bookshelf.continue.cover",
                             "result" to (success?.result?.dataSource?.name ?: "error"),
                             "duration_ms" to SystemClock.elapsedRealtime() - coverStarted)
@@ -161,18 +181,19 @@ internal fun ContinueReadingCard(
                     .weight(1f)
                     .heightIn(min = Dimens.coverDetailHeight),
             ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(Dimens.gapS),
+                ) {
+                    Text("继续阅读", Modifier.weight(1f), style = MiuixTheme.textStyles.footnote1, color = content)
+                    Text(formatRelativeTime(book.lastActiveAt()), style = MiuixTheme.textStyles.footnote1, color = content)
+                }
                 Text(
-                    "继续阅读",
-                    style = MiuixTheme.textStyles.body2,
-                    fontWeight = FontWeight.Medium,
-                    color = content,
-                )
-                Text(
-                    book.title,
+                    book.displayTitle,
                     style = MiuixTheme.textStyles.headline2,
                     fontWeight = FontWeight.Medium,
                     color = content,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = Dimens.gapXS),
                 )
@@ -205,13 +226,6 @@ internal fun ContinueReadingCard(
                         )
                     }
                 }
-                Text(
-                    "上次阅读 · ${formatRelativeTime(book.lastActiveAt())}",
-                    style = MiuixTheme.textStyles.footnote1,
-                    color = content,
-                    maxLines = 1,
-                    modifier = Modifier.padding(top = Dimens.gapXS),
-                )
             }
         }
     }
