@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -244,7 +246,7 @@ val decodeSharedViewKit by tasks.registering {
     outputs.file(decoded)
     doLast {
         val text = encoded.asFile.readText().filterNot { it.isWhitespace() }
-        decoded.asFile.writeBytes(java.util.Base64.getDecoder().decode(text))
+        decoded.asFile.writeBytes(Base64.getDecoder().decode(text))
     }
 }
 tasks.named("preBuild") { dependsOn(decodeSharedViewKit) }

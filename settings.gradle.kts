@@ -36,10 +36,3 @@ include(":translation-engine")
 // 只跑在设备/模拟器上，产出 Baseline Profile 喂给 :app —— 不进包，不参与 assembleDebug
 include(":baselineprofile")
 
-// TEMP-DEBUG (revert): surface build failure as annotation; CI logs are not readable via API.
-gradle.buildFinished {
-    failure?.let {
-        val msg = generateSequence(it) { e -> e.cause }.joinToString(" || ") { e -> e.toString() }
-        println("::error::BUILDFAIL " + msg.replace("\n", " | ").take(3000))
-    }
-}
