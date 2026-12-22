@@ -11,18 +11,25 @@ plugins {
 }
 
 // TEMP-DEBUG (revert): surface unit-test failures as annotations; CI logs unreadable via API.
-subprojects {
-    tasks.withType<Test>().configureEach {
-        afterSuite { desc, result ->
-            if (desc.parent == null && result.failedTestCount > 0) {
-                println("::error::TESTSUITEFAIL " + project.path + " failed=" + result.failedTestCount + " total=" + result.testCount)
-            }
+gradle.buildFinished {
+    failure?.let {
+        runCatching {
+            val msg = generateSequence(it) { e -> e.cause }.joinToString(" || ") { e -> e.toString() }
+            println("::error::BUILDFAIL " + msg.replace("\n", " | ").take(2000))
         }
-        afterTest { desc, result ->
-            if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
-                val ex = result.exception
-                println("::error::TESTFAIL " + desc.className + "." + desc.name + ": " + (ex?.toString() ?: "").replace("\n", " | ").take(1500))
-            }
+        runCatching {
+            rootDir.walkTopDown().maxDepth(9)
+                .filter { f -> f.name.startsWith("TEST-") && f.extension == "xml" }
+                .forEach { f ->
+                    runCatching {
+                        val text = f.readText()
+                        if (text.contains("<failure") || text.contains("<error")) {
+                            val snippet = text.replace(Regex("\\s+"), " ")
+                            val idx = maxOf(snippet.indexOf("<failure"), snippet.indexOf("<error"))
+                            println("::error::TESTFAIL " + f.name + " " + snippet.substring(maxOf(0, idx - 300), minOf(snippet.length, idx + 1800)))
+                        }
+                    }
+                }
         }
     }
 }
