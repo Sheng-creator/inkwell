@@ -851,7 +851,7 @@ private fun DrawScope.drawCurlPage(
     }
     // 渲染器已铺纸色。透明的正文层合成到同一纸色，淡墨和插图保留原有透明度。
     if (Color(theme.background).alpha == 1f) {
-        drawPageContent(page, layout, theme, dialogue = dialogue, showBookTextColor = showBookTextColor, backgroundImage = backgroundImage)
+        drawPageContent(page, layout, theme, dialogue = dialogue, showBookTextColor = showBookTextColor)
     } else {
         drawPage(page, layout, theme, dialogue = dialogue, showBookTextColor = showBookTextColor, backgroundImage = backgroundImage)
     }
