@@ -27,14 +27,17 @@ import com.radium.inkwell.ui.components.AppMenuItem
 import com.radium.inkwell.ui.components.groupedCardItem
 import com.radium.inkwell.ui.components.horizontalOnly
 import com.radium.inkwell.ui.components.pageScroll
+import com.radium.inkwell.ui.components.animationsEnabled
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -47,11 +50,15 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.radium.inkwell.core.source.SearchResult
+import com.radium.inkwell.data.prefs.normalizeSearchKeyword
 import com.radium.inkwell.ui.components.AppAlertDialog
 import com.radium.inkwell.ui.components.BookListRow
 import com.radium.inkwell.ui.components.ChipRow
@@ -72,6 +79,14 @@ import com.radium.inkwell.ui.explore.ExploreSourceCapsule
 import com.radium.inkwell.ui.explore.ExploreSourceSheet
 import com.radium.inkwell.ui.explore.ExploreViewModel
 import com.radium.inkwell.ui.theme.AppTheme
+import com.radium.inkwell.ui.theme.AppShapes
+import com.radium.inkwell.ui.nav.BookLaunchSource
+import com.radium.inkwell.ui.nav.CoverAnchor
+import com.radium.inkwell.ui.nav.SharedViewReaderBridge
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.unit.LayoutDirection
+import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.SnackbarHostState
 import top.yukonga.miuix.kmp.basic.Text
@@ -80,6 +95,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 @Composable
 fun SearchScreen(
     onBack: () -> Unit,
+    onOpenBook: (String, BookLaunchSource) -> Unit,
     onOpenPreview: (List<SearchResult>) -> Unit,
     onOpenSourceManage: () -> Unit,
     viewModel: SearchViewModel,
@@ -87,6 +103,8 @@ fun SearchScreen(
     initiallyExplore: Boolean = false,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val hiddenAnchor by SharedViewReaderBridge.hiddenAnchor.collectAsStateWithLifecycle()
+    val shelfResults by viewModel.shelfResults.collectAsStateWithLifecycle()
     val exploreState by exploreViewModel.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     CollectMessages(viewModel.messages, snackbar)
@@ -108,6 +126,22 @@ fun SearchScreen(
         }
     }
 
+    // 输入框同步出字，筛选在后台完成。只展示与框内关键词一致的那一批书。
+    val query = viewModel.query
+    val shelfKeyword = remember(query) { normalizeSearchMatch(query) }
+    val shelfMatches = shelfResults?.takeIf { it.keyword == shelfKeyword }
+    val shelfBooks = shelfMatches?.books.orEmpty()
+    val showHistory = shelfKeyword.isEmpty() && state.history.isNotEmpty()
+    val isOnlineQuery = !showExplore && shelfKeyword.isNotEmpty() &&
+        normalizeSearchKeyword(query) == state.submittedKeyword
+    val showOnlineResults = isOnlineQuery && (state.searching || state.searchPaused ||
+        state.results.isNotEmpty() || state.hasMore || state.loadingMore)
+    val showOnlineEmpty = isOnlineQuery && !showOnlineResults && (state.allFailed || state.sourceCount > 0)
+    val useOnlineScroll = isOnlineQuery && (showOnlineResults || shelfBooks.isNotEmpty())
+
+    // 编辑关键词时从书架命中的第一本开始，不改上一次在线结果的位置。
+    val shelfListState = key(shelfKeyword) { rememberLazyListState() }
+    val scrollScope = rememberCoroutineScope()
     // 滚动位置活在 ViewModel：进详情再返回时 Composable 会重建，但 VM 还在返回栈上。
     // 初值从 VM 读；滑动过程持续写回。只有 searchId/sortId 相对上次钉顶变了才滚回顶 ——
     // 否则 LaunchedEffect 在「返回重建」时也会再跑一遍，把位置冲成 0。
@@ -115,7 +149,8 @@ fun SearchScreen(
         initialFirstVisibleItemIndex = viewModel.listIndex,
         initialFirstVisibleItemScrollOffset = viewModel.listOffset,
     )
-    LaunchedEffect(listState) {
+    LaunchedEffect(listState, useOnlineScroll) {
+        if (!useOnlineScroll) return@LaunchedEffect
         snapshotFlow {
             Triple(
                 listState.firstVisibleItemIndex,
@@ -127,14 +162,14 @@ fun SearchScreen(
             viewModel.noteScroll(index, offset)
         }
     }
-    LaunchedEffect(state.searchId, state.sortId) {
-        if (viewModel.consumeScrollToTopIfNeeded(state.searchId, state.sortId)) {
+    LaunchedEffect(state.searchId, state.sortId, useOnlineScroll) {
+        if (useOnlineScroll && viewModel.consumeScrollToTopIfNeeded(state.searchId, state.sortId)) {
             listState.scrollToItem(0)
         }
     }
     // LazyColumn 会保留首个可见项。首轮补齐时，尚未滚动的用户应看到最新的第一条。
-    LaunchedEffect(state.results.firstOrNull()?.key) {
-        if (state.results.isNotEmpty() && state.page == 1 && !viewModel.userScrolled) {
+    LaunchedEffect(state.results.firstOrNull()?.key, useOnlineScroll) {
+        if (useOnlineScroll && state.results.isNotEmpty() && state.page == 1 && !viewModel.userScrolled) {
             listState.scrollToItem(0)
             viewModel.noteScroll(0, 0)
         }
@@ -154,22 +189,14 @@ fun SearchScreen(
     // 从预览页返回（已经搜过）不抢焦点，别平白把键盘弹出来挡住结果
     val searchFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
-        if (!exploreSelected && state.searchId == 0 && viewModel.query.isEmpty()) searchFocus.requestFocus()
+        if (!exploreSelected && state.searchId == 0 && query.isEmpty()) searchFocus.requestFocus()
     }
-    // 历史在两种时候出来：进页还没搜过；搜过之后把输入框清空了 —— 清空就是「换个词」的意思，
-    // 这时候还摆着上一个词的结果（或「没找到」）没有用，从前得退出页面再进来才看得到历史。
-    // 正在搜 / 暂停着的时候不让位：结果还在长，或者等着用户点「继续搜索」。
-    val idle = !state.searching && !state.searchPaused
-    // 「清空了输入框」要单独成立，不能只靠有没有历史：清空后把历史删光，
-    // 否则会落回上一个词的旧结果，顶着一个空搜索框
-    val cleared = idle && state.searchId > 0 && viewModel.query.isBlank()
-    val showHistory = idle && state.history.isNotEmpty() && (state.searchId == 0 || cleared)
-    val showEmpty = !showHistory && ((state.results.isEmpty() && idle && !state.hasMore && !state.loadingMore) || cleared)
-    val showResults = !showHistory && !showEmpty
 
     AppScaffold(
         avoidIme = true,
         containerColor = pageColor,
+        // 从「发现」切回居中空态时，等来源胶囊退场再停止取样，避免它滑出前先变成实色。
+        blurBars = showExplore || showHistory || shelfBooks.isNotEmpty() || showOnlineResults || sourceBarHeight > 0.dp,
         topBar = {
             // 留窄栏：标题位放的是输入框。换成 AppTopBar 的大标题，输入框没处放 ——
             // 大标题那一行只收文字，Miuix 的顶栏标题也只收字符串
@@ -179,8 +206,11 @@ fun SearchScreen(
                 },
                 containerColor = pageColor,
                 actions = {
-                    AppIconButton(onClick = submitSearch) {
-                        Icon(AppIcons.Search, contentDescription = "搜索")
+                    AppIconButton(
+                        onClick = submitSearch,
+                        enabled = shelfKeyword.isNotEmpty(),
+                    ) {
+                        Icon(AppIcons.Search, contentDescription = "在线搜索")
                     }
                 },
                 // 进度条、暂停条、数量/排序条都钉在顶栏里：结果列表从它们下面滚过去、一起被毛玻璃盖住，
@@ -208,7 +238,7 @@ fun SearchScreen(
                             contentPadding = PaddingValues(horizontal = Dimens.listHorizontal),
                         )
                     }
-                    if (!showExplore) {
+                    if (isOnlineQuery) {
                         AnimatedVisibility(
                             visible = state.searching || state.searchPaused,
                             enter = expandEnter(),
@@ -228,7 +258,7 @@ fun SearchScreen(
                                 }
                             }
                         }
-                        if (showResults) {
+                        if (showOnlineResults) {
                             // 列表上方一条：左侧数量、右侧当前排序。不塞进标题行 ——
                             // 那一行已经是搜索框 + 搜索按钮，再加排序图标会挤成一团。
                             SearchSortBar(
@@ -243,7 +273,7 @@ fun SearchScreen(
             ) {
                 SearchField(
                     // 读 VM 里同步更新的那份，不读 StateFlow（理由见 SearchViewModel.query）
-                    value = viewModel.query,
+                    value = query,
                     onValueChange = viewModel::setQuery,
                     placeholder = "书名 / 作者",
                     onSearch = submitSearch,
@@ -284,39 +314,11 @@ fun SearchScreen(
                     onRemove = viewModel::removeHistory,
                     onClear = { confirmClearHistory = true },
                 )
-            } else if (showEmpty) {
-                if (state.searchId > 0 && !cleared && state.allFailed) {
-                    // 每个源都超时或报错：多半是网络问题，不是书源里没这本。说「没找到」会让人换词白搜
-                    ErrorState(
-                        title = "来源都没有响应",
-                        message = "搜索的来源全部超时或出错，请检查网络后重试",
-                        onRetry = viewModel::retrySearch,
-                        modifier = Modifier.padding(padding),
-                    )
-                } else if (state.searchId > 0 && state.sourceCount > 0 && !cleared) {
-                    // 搜完了一本没有。从前这里落回进页时那句「按已启用的规则搜索」，
-                    // 看起来像什么都没发生 —— 用户分不清是没搜、还是搜了没有。
-                    EmptyState(
-                        icon = AppIcons.Search,
-                        title = "没有找到相关的书",
-                        hint = "试试更短的书名或作者名",
-                        modifier = Modifier.padding(padding),
-                    )
-                } else if (state.historyLoaded) {
-                    // 历史还没读到时什么都不画：读到后要么是历史列表、要么才是这块空态，别先闪一下它
-                    EmptyState(
-                        icon = AppIcons.Search,
-                        title = "按已启用的来源搜索",
-                        hint = "输入书名或作者；还没导入来源时搜不到结果",
-                        modifier = Modifier.padding(padding),
-                    )
-                }
-            } else {
-                // 结果拼成一张卡（HyperOS 的灰底白卡），行间不留缝 —— 留了卡就断开
-                val resultCount = state.results.size
+            } else if (shelfBooks.isNotEmpty() || showOnlineResults) {
+                val onlineResults = if (showOnlineResults) state.results else emptyList()
                 val resultSearchId = state.searchId
                 LazyColumn(
-                    state = listState,
+                    state = if (useOnlineScroll) listState else shelfListState,
                     modifier = listModifier,
                     contentPadding = PaddingValues(
                         top = padding.calculateTopPadding() + Dimens.gapS,
@@ -324,9 +326,66 @@ fun SearchScreen(
                     ),
                     overscrollEffect = null,
                 ) {
+                    if (shelfBooks.isNotEmpty()) {
+                        item(key = "shelf-header") {
+                            val animateScroll = animationsEnabled()
+                            val jumpToOnline: (@Composable () -> Unit)? = if (onlineResults.isNotEmpty()) {
+                                {
+                                    AppTextButton("查看在线结果", onClick = {
+                                        scrollScope.launch {
+                                            if (animateScroll) listState.animateScrollToItem(shelfBooks.size + 1)
+                                            else listState.scrollToItem(shelfBooks.size + 1)
+                                        }
+                                    })
+                                }
+                            } else null
+                            SectionHeader("书架", trailing = jumpToOnline)
+                        }
+                        itemsIndexed(shelfBooks, key = { _, book -> "shelf:${book.id}" }, contentType = { _, _ -> "shelf" }) { index, book ->
+                            val coverAnchor = remember(book.id, book.displayCoverPath) { CoverAnchor() }
+                            val windowSize = LocalWindowInfo.current.containerSize
+                            val density = LocalDensity.current
+                            val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+                            BookListRow(
+                                title = book.displayTitle,
+                                subtitle = book.author,
+                                caption = book.title.takeIf { it != book.displayTitle }?.let { "原名 $it" },
+                                coverModel = book.displayCoverPath,
+                                onClick = {
+                                    if (state.searching || state.loadingMore) viewModel.pauseSearch()
+                                    keyboard?.hide()
+                                    focusManager.clearFocus()
+                                    onOpenBook(
+                                        book.id,
+                                        BookLaunchSource.fromAnchor(
+                                            anchor = coverAnchor,
+                                            windowSize = windowSize,
+                                            title = book.displayTitle,
+                                            cornerRadiusPx = with(density) { AppShapes.radiusSmall.toPx() },
+                                            placeholderChars = 2,
+                                            isRtl = isRtl,
+                                            topCoverPx = with(density) { padding.calculateTopPadding().toPx() },
+                                            bottomCoverPx = with(density) { padding.calculateBottomPadding().toPx() },
+                                        ),
+                                    )
+                                },
+                                modifier = Modifier.groupedCardItem(index, shelfBooks.size),
+                                coverAnchor = coverAnchor,
+                                hiddenAnchor = hiddenAnchor,
+                            )
+                        }
+                        if (showOnlineResults) {
+                            item(key = "online-header") { SectionHeader("在线结果") }
+                        }
+                        if (showOnlineEmpty) {
+                            item(key = "online-empty") {
+                                OnlineSearchEmptyState(state.allFailed, viewModel::retrySearch)
+                            }
+                        }
+                    }
                     // key 必须与合并键是同一个（SearchHit.key）：拿代表条目的 sourceId|bookUrl 当 key 的话，
                     // 一个书源把同一地址列成两本书就撞 key 崩溃，见 searchKey
-                    itemsIndexed(state.results, key = { _, hit -> hit.key }) { index, hit ->
+                    itemsIndexed(onlineResults, key = { _, hit -> hit.key }, contentType = { _, _ -> "online" }) { index, hit ->
                         val result = hit.result
                         // 合并进这一行的任何一个源已经在架，这一行就是「已加入」（见 ShelfIndex）
                         val inShelf = hit.results.any { it in state.shelf }
@@ -358,11 +417,11 @@ fun SearchScreen(
                             },
                             modifier = Modifier
                                 .onPlaced { viewModel.noteFirstResultPlaced(resultSearchId) }
-                                .groupedCardItem(index, resultCount),
+                                .groupedCardItem(index, onlineResults.size),
                             colors = ContentListDefaults.plainColors(),
                         )
                     }
-                    if (state.loadingMore || (state.hasMore && !state.searchPaused && !state.searching)) {
+                    if (showOnlineResults && (state.loadingMore || (state.hasMore && !state.searchPaused && !state.searching))) {
                         item(key = "search-pagination") {
                             Box(Modifier.fillMaxWidth().padding(Dimens.gapL), contentAlignment = Alignment.Center) {
                                 if (state.loadingMore) {
@@ -377,6 +436,22 @@ fun SearchScreen(
                         }
                     }
                 }
+            } else if (showOnlineEmpty) {
+                OnlineSearchEmptyState(state.allFailed, viewModel::retrySearch, Modifier.padding(padding))
+            } else if (shelfKeyword.isNotEmpty() && shelfMatches != null) {
+                EmptyState(
+                    icon = AppIcons.Search,
+                    title = "书架上没有匹配的书",
+                    hint = if (isOnlineQuery) "试试更短的书名或作者名" else "点右上角搜索查找在线书籍",
+                    modifier = Modifier.padding(padding),
+                )
+            } else if (shelfKeyword.isEmpty() && state.historyLoaded) {
+                EmptyState(
+                    icon = AppIcons.Search,
+                    title = "输入即搜书架",
+                    hint = "点右上角搜索或按键盘搜索键联网查找",
+                    modifier = Modifier.padding(padding),
+                )
             }
         }
     }
@@ -397,10 +472,30 @@ fun SearchScreen(
             onDismissRequest = { confirmClearHistory = false },
             title = "清空搜索历史？",
             confirmText = "清空",
+            closeOnConfirm = true,
             onConfirm = {
                 confirmClearHistory = false
                 viewModel.clearHistory()
             },
+        )
+    }
+}
+
+@Composable
+private fun OnlineSearchEmptyState(allFailed: Boolean, onRetry: () -> Unit, modifier: Modifier = Modifier) {
+    if (allFailed) {
+        ErrorState(
+            title = "来源都没有响应",
+            message = "搜索的来源全部超时或出错，请检查网络后重试",
+            onRetry = onRetry,
+            modifier = modifier,
+        )
+    } else {
+        EmptyState(
+            icon = AppIcons.Search,
+            title = "没有找到在线书籍",
+            hint = "试试更短的书名或作者名",
+            modifier = modifier,
         )
     }
 }
@@ -425,6 +520,7 @@ private fun SearchHistoryList(
     onClear: () -> Unit,
 ) {
     val motion = AppTheme.motionScheme
+    val animate = animationsEnabled()
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(top = topInset, bottom = Dimens.gapL + bottomInset),
@@ -441,9 +537,9 @@ private fun SearchHistoryList(
                 // 删一条时它淡出、下面的挪上来补位；否则那一行是硬消失，看不出删的是哪条
                 modifier = Modifier
                     .animateItem(
-                        fadeInSpec = motion.defaultEffectsSpec(),
-                        placementSpec = motion.defaultSpatialSpec(),
-                        fadeOutSpec = motion.fastEffectsSpec(),
+                        fadeInSpec = if (animate) motion.defaultEffectsSpec() else null,
+                        placementSpec = if (animate) motion.defaultSpatialSpec() else null,
+                        fadeOutSpec = if (animate) motion.fastEffectsSpec() else null,
                     )
                     .groupedCardItem(index, history.size),
                 // 行尾 48dp 的 × 比一行字高：它撑开行高，上下只留 8dp（照默认的 16dp 会胖成 80dp）
@@ -490,7 +586,7 @@ private fun SearchSortBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            if (count == 0 && searching) "搜索中…" else "共 $count 本",
+            if (count == 0 && searching) "在线搜索中…" else "在线结果 $count 本",
             style = MiuixTheme.textStyles.body2,
             fontWeight = FontWeight.Medium,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,

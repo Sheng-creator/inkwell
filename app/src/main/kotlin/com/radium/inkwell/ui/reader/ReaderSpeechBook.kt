@@ -35,7 +35,8 @@ internal class ReaderSpeechBook(
     private val source = (source as? LocalReaderBookSource)?.retain() ?: source
     private data class Progress(val position: ReadPosition, val sourceChapter: ChapterEntity?)
     private val progress = Channel<Progress>(Channel.CONFLATED)
-    val title = book.title
+    var title = book.displayTitle
+        private set
     var hidden = book.hidden
         private set
     val chapterCount get() = source.chapterCount
@@ -62,6 +63,7 @@ internal class ReaderSpeechBook(
 
     fun updateBook(latest: BookEntity?): Boolean {
         if (latest == null || latest.deleted || !book.hasSameReadingSource(latest)) return false
+        title = latest.displayTitle
         hidden = latest.hidden
         return true
     }
@@ -111,14 +113,8 @@ internal suspend fun purifyReaderContent(
     }
 }
 
-internal fun prepareReaderChapter(content: ChapterContent, title: String, bookTitle: String): ChapterContent {
-    val elements = RepeatedTitle.strip(content.elements, title, bookTitle)
-    val removed = content.elements.size - elements.size
-    return if (removed == 0) content else ChapterContent(
-        elements,
-        content.anchors.mapValues { (_, index) -> (index - removed).coerceAtLeast(0) },
-    )
-}
+internal fun prepareReaderChapter(content: ChapterContent, title: String, bookTitle: String): ChapterContent =
+    RepeatedTitle.strip(content, title, bookTitle)
 
 internal suspend fun readerChapterText(
     title: String,
@@ -126,8 +122,12 @@ internal suspend fun readerChapterText(
     simplify: Boolean,
     chineseConverter: IcuChineseConverter,
 ): ReaderChineseText {
-    if (!simplify) return ReaderChineseText(title, content)
+    if (!simplify && content.legacyElements == null) return ReaderChineseText(title, content)
     return withContext(Dispatchers.Default) {
-        simplifyReaderChapter(title, content, chineseConverter::toSimplified) { ensureActive() }
+        if (simplify) {
+            simplifyReaderChapter(title, content, chineseConverter::toSimplified) { ensureActive() }
+        } else {
+            ReaderChineseText(title, content, bookFormatOffsets(title, content) { ensureActive() })
+        }
     }
 }

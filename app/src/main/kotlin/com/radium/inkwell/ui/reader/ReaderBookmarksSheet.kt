@@ -12,7 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
-import com.radium.inkwell.data.db.entity.BookmarkEntity
+import com.radium.inkwell.data.db.entity.SyncBookmarkEntity
 import com.radium.inkwell.ui.components.AppBottomSheet
 import com.radium.inkwell.ui.components.AppIconButton
 import com.radium.inkwell.ui.components.AppIcons
@@ -31,13 +31,13 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
  * 本书的书签：点一条跳回那个位置（走 [ReaderViewModel.gotoChapter]，与目录跳章同一条路），
- * 行尾的桶删掉它（软删，见 [BookmarkEntity.deletedAt]）。
+ * 行尾的桶删掉它（软删，见 [SyncBookmarkEntity.deletedAt]）。
  */
 @Composable
 internal fun ReaderBookmarksSheet(
-    bookmarks: List<BookmarkEntity>,
+    bookmarks: List<SyncBookmarkEntity>,
     onDismiss: () -> Unit,
-    onSelect: (BookmarkEntity) -> Unit,
+    onSelect: (SyncBookmarkEntity) -> Unit,
     onDelete: (String) -> Unit,
 ) {
     AppBottomSheet(onDismissRequest = onDismiss, title = "书签", padNavigationBar = false) {
