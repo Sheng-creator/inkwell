@@ -4,6 +4,7 @@ import com.radium.inkwell.core.model.ChapterContent
 import com.radium.inkwell.core.model.ContentElement
 import com.radium.inkwell.core.source.BookSourceEngine
 import com.radium.inkwell.core.source.BookSourceRule
+import com.radium.inkwell.core.source.PurifyRule
 import com.radium.inkwell.core.source.SourceHttpClient
 import com.radium.inkwell.data.db.dao.ChapterDao
 import com.radium.inkwell.data.db.entity.ChapterEntity
@@ -33,6 +34,7 @@ class NetReaderRefreshTest {
     private val server = MockWebServer().also { it.start() }
     private val url = server.url("/chapter").toString()
     private val old = ChapterContent(listOf(ContentElement.Paragraph("原来的正文")))
+    private var globalRules = emptyList<PurifyRule>()
     private val marked = mutableListOf<String>()
     private val healthScope = CoroutineScope(Dispatchers.Unconfined)
     private val dao = Proxy.newProxyInstance(
@@ -49,7 +51,10 @@ class NetReaderRefreshTest {
                 "bookSourceUrl":"${server.url("/")}","bookSourceName":"测试",
                 "ruleContent":{"content":"id.content@html"}
             }"""),
-            BookSourceEngine(SourceHttpClient(OkHttpClient(), retryBaseDelayMs = 1, allowPrivateNetwork = true)),
+            BookSourceEngine(
+                SourceHttpClient(OkHttpClient(), retryBaseDelayMs = 1, allowPrivateNetwork = true),
+                globalPurify = { _, _ -> globalRules },
+            ),
             cache, dao, SourceReadHealth(InMemorySourceReadHealthDao(), healthScope),
         )
     }
@@ -92,9 +97,27 @@ class NetReaderRefreshTest {
     }
 
     @Test
+    fun `全局规则在显式获取时应用且只更新选中的缓存章节`() = runBlocking {
+        val original = ChapterContent(listOf(ContentElement.Paragraph("一双草鞋能卖四块钱。")))
+        val otherUrl = server.url("/other").toString()
+        cache.write("book", url, original)
+        cache.write("book", otherUrl, original)
+        globalRules = listOf(PurifyRule("一双草鞋", "一双布鞋", isRegex = false))
+        assertEquals(original, source.loadChapter(0))
+        assertEquals(0, server.requestCount)
+
+        server.enqueue(MockResponse().setBody("<div id='content'><p>一双草鞋能卖四块钱。</p></div>"))
+        val fresh = source.fetchFreshChapter(0)
+        source.cacheFreshChapter(url, fresh, source.cacheEpoch())
+        assertEquals(listOf(ContentElement.Paragraph("一双布鞋能卖四块钱。")), source.loadChapter(0).elements)
+        assertEquals(original, cache.read("book", otherUrl))
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
     fun `旧文字首屏和预取不联网，后台补全在响应到达后才更新缓存`() = runBlocking {
         cache.write("book", url, old)
-        root.resolve("book").listFiles()!!.single().writeText("\u0001V4\n原来的正文")
+        root.resolve("book").listFiles()!!.single { it.extension == "txt" }.writeText("\u0001V4\n原来的正文")
         val imageUrl = server.url("/illustration.png").toString()
         val release = holdResponse(
             MockResponse().setBody("<div id='content'><p>原来的正文</p><img src='$imageUrl'></div>"),

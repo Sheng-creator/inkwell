@@ -2,6 +2,7 @@ package com.radium.inkwell.reader.render
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.ResolvedTextDirection
@@ -32,6 +33,8 @@ data class TextSelection(
     val text: String,
     /** 终点所在的排版元素；单段选区就是 [elementIndex] */
     val endElementIndex: Int = elementIndex,
+    /** 仅作定位提示时在绘制阶段取底色，淡出无需逐帧重组阅读页。 */
+    val highlightTint: (() -> Color)? = null,
 ) {
     val isSingleParagraph: Boolean get() = endElementIndex == elementIndex
     val isEmpty: Boolean get() = (isSingleParagraph && end <= start) || text.isBlank()
@@ -46,6 +49,10 @@ data class SelectionHandlePosition(val anchor: Offset, val lineCenterY: Float)
 
 /** 选区和手柄共用实际排版的字框，包含对齐后行末的字符宽度。 */
 internal inline fun TextLayoutResult.forEachSelectionBox(start: Int, end: Int, action: (Rect) -> Unit) {
+    forEachGlyphBox(start, end) { _, box -> action(box) }
+}
+
+internal inline fun TextLayoutResult.forEachGlyphBox(start: Int, end: Int, action: (Int, Rect) -> Unit) {
     val bounds = multiParagraph.fillBoundingBoxes(TextRange(start, end), FloatArray((end - start) * 4), 0)
     // 批量字框的纵坐标可能从选区所在的子段落重新起算；中文两端对齐会给每行建一个子段落。
     for (line in getLineForOffset(start)..getLineForOffset(end - 1)) {
@@ -57,7 +64,7 @@ internal inline fun TextLayoutResult.forEachSelectionBox(start: Int, end: Int, a
             val i = (offset - start) * 4
             val left = bounds[i]
             val right = bounds[i + 2]
-            if (left < right) action(Rect(left, top, right, bottom))
+            if (left < right) action(offset, Rect(left, top, right, bottom))
         }
     }
 }
@@ -186,7 +193,7 @@ fun RenderablePage.selectionHandlePosition(
     val top = layout.marginTopPx + layout.headerHeightPx + slice.yTopInPage - para.lineTop(slice.startLine)
     val bottom = para.lineBottom(line)
     return SelectionHandlePosition(
-        anchor = Offset(layout.marginLeftPx + x, top + bottom),
+        anchor = Offset(layout.marginLeftPx + slice.textLeft + x, top + bottom),
         lineCenterY = top + (para.lineTop(line) + bottom) / 2f,
     )
 }
@@ -300,12 +307,14 @@ private fun RenderablePage.snap(point: TextPoint, edge: SelectionEnd): TextPoint
 private fun RenderablePage.pointAt(x: Float, y: Float, layout: LayoutSpec): TextPoint? {
     val contentTop = layout.marginTopPx + layout.headerHeightPx
     val slice = textSlices().minByOrNull { s ->
-        val top = contentTop + s.yTopInPage
-        when {
-            y < top -> top - y
-            y > top + s.height -> y - top - s.height
-            else -> 0f
-        }
+        val cell = s.tableCell
+        val top = contentTop + s.yTopInPage - (cell?.padding ?: 0f)
+        val dy = maxOf(top - y, y - top - (cell?.height ?: s.height), 0f)
+        val dx = cell?.let {
+            val left = layout.marginLeftPx + cell.left
+            maxOf(left - x, x - left - cell.width, 0f)
+        } ?: 0f
+        dx * dx + dy * dy
     } ?: return null
     val para = measured[slice.elementIndex] ?: return null
     return TextPoint(slice.elementIndex, offsetOnSlice(slice, x, y, layout, para))
@@ -371,7 +380,11 @@ private fun RenderablePage.hitTest(
         item is PageItem.TextSlice && run {
             val s = item
             val top = contentTop + s.yTopInPage
-            y >= top && y <= top + s.height
+            val inColumn = s.tableCell?.let { cell ->
+                val left = layout.marginLeftPx + cell.left
+                x >= left && x < left + cell.width
+            } ?: true
+            inColumn && y >= top && y <= top + s.height
         }
     } as? PageItem.TextSlice ?: return null
     val para = measured[slice.elementIndex] ?: return null
@@ -390,7 +403,7 @@ private fun toParagraphLocal(
     layout: LayoutSpec,
     para: com.radium.inkwell.reader.measure.MeasuredParagraph,
 ): Pair<Float, Float> {
-    val contentLeft = layout.marginLeftPx
+    val contentLeft = layout.marginLeftPx + slice.textLeft
     val contentTop = layout.marginTopPx + layout.headerHeightPx
     val sliceTopInParagraph = para.lineTop(slice.startLine)
     return (x - contentLeft) to (y - contentTop - slice.yTopInPage + sliceTopInParagraph)
