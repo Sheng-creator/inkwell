@@ -246,5 +246,7 @@ class InkwellApp : Application(), SingletonImageLoader.Factory {
     private companion object {
         const val MIN_SYNC_INTERVAL_MS = 60_000L
         const val COLD_START_SWEEP_DELAY_MS = 10_000L
+        const val COVER_CACHE_MIN_BYTES = 15L * 1024 * 1024
+        const val COVER_CACHE_MAX_BYTES = 48L * 1024 * 1024
     }
 }
