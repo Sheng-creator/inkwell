@@ -31,6 +31,7 @@ subprojects {
     }
     tasks.withType<Test>().configureEach {
         finalizedBy(dumpTestFailures)
-        doFirst { System.err.println("::warning file=build.gradle.kts,line=1::TESTTASK " + project.path + ":" + name) }
+        val label = project.path + ":" + name
+        doFirst { System.err.println("::warning file=build.gradle.kts,line=1::TESTTASK " + label) }
     }
 }
