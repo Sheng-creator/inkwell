@@ -11,25 +11,21 @@ plugins {
 }
 
 // TEMP-DEBUG (revert): surface unit-test failures as annotations; CI logs unreadable via API.
-gradle.buildFinished {
-    failure?.let {
-        runCatching {
-            val msg = generateSequence(it) { e -> e.cause }.joinToString(" || ") { e -> e.toString() }
-            println("::error::BUILDFAIL " + msg.replace("\n", " | ").take(2000))
-        }
-        runCatching {
-            rootDir.walkTopDown().maxDepth(9)
-                .filter { f -> f.name.startsWith("TEST-") && f.extension == "xml" }
-                .forEach { f ->
-                    runCatching {
-                        val text = f.readText()
-                        if (text.contains("<failure") || text.contains("<error")) {
-                            val snippet = text.replace(Regex("\\s+"), " ")
-                            val idx = maxOf(snippet.indexOf("<failure"), snippet.indexOf("<error"))
-                            println("::error::TESTFAIL " + f.name + " " + snippet.substring(maxOf(0, idx - 300), minOf(snippet.length, idx + 1800)))
-                        }
-                    }
+subprojects {
+    tasks.withType<Test>().configureEach {
+        addTestListener(object : org.gradle.api.tasks.testing.TestListener {
+            override fun beforeSuite(suite: org.gradle.api.tasks.testing.TestDescriptor) {}
+            override fun afterSuite(suite: org.gradle.api.tasks.testing.TestDescriptor, result: org.gradle.api.tasks.testing.TestResult) {
+                if (suite.parent == null && result.failedTestCount > 0) {
+                    println("::error::TESTSUITEFAIL " + project.path + " failed=" + result.failedTestCount + " total=" + result.testCount)
                 }
-        }
+            }
+            override fun beforeTest(testDescriptor: org.gradle.api.tasks.testing.TestDescriptor) {}
+            override fun afterTest(testDescriptor: org.gradle.api.tasks.testing.TestDescriptor, result: org.gradle.api.tasks.testing.TestResult) {
+                if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
+                    println("::error::TESTFAIL " + testDescriptor.className + "." + testDescriptor.name + ": " + (result.exception?.toString() ?: "").replace("\n", " | ").take(1500))
+                }
+            }
+        })
     }
 }
