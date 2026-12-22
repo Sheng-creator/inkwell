@@ -66,8 +66,9 @@ class ReaderSourceRecoveryTest {
         db.bookDao().upsert(book)
         val vm = ReaderViewModel(
             book.id, books, db.chapterDao(), db.bookSourceHitDao(), koin.get(), sources, net, engine, cache,
-            prefs, koin.get(), AutoSourceSwitcher(sources, engine), koin.get(), koin.get(), health,
-            koin.get(), koin.get(), koin.get(), bookmarkDao = db.bookmarkDao(),
+            prefs, koin.get(), AutoSourceSwitcher(sources, engine), koin.get(), koin.get(), koin.get(),
+            health, koin.get(), koin.get(), koin.get(), koin.get(), koin.get(),
+            bookmarkDao = db.bookmarkDao(),
         )
         try {
             withTimeout(15_000) {

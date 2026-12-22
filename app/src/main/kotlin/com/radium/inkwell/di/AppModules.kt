@@ -196,7 +196,7 @@ val appModule = module {
     viewModel { (bookId: String) ->
         ReaderViewModel(
             bookId, get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(),
-            get(), get(), get(), get(), get(), get(), get(), bookmarkDao = get(),
+            get(), get(), get(), get(), get(), get(), get(), get(), bookmarkDao = get(),
         )
     }
     viewModel { SearchViewModel(get(), get(), get(), get()) }
