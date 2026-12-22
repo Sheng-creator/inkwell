@@ -42,15 +42,14 @@ gradle.buildFinished {
     failure?.let {
         val msg = generateSequence(it) { e -> e.cause }.joinToString(" || ") { e -> e.toString() }
         println("::error::BUILDFAIL " + msg.replace("\n", " | ").take(2500))
-        rootDir.walkTopDown().maxDepth(6)
+        rootDir.walkTopDown().maxDepth(9)
             .filter { f -> f.name.startsWith("TEST-") && f.extension == "xml" }
             .forEach { f ->
                 val text = f.readText()
                 if (text.contains("<failure") || text.contains("<error")) {
-                    val cases = Regex("""<testcase name="([^"]+)" classname="([^"]+)"[^>]*>\s*<(?:failure|error) message="([^"]*)"""")
-                        .findAll(text).take(6)
-                        .joinToString(" ;; ") { m -> m.groupValues[2] + "." + m.groupValues[1] + ": " + m.groupValues[3] }
-                    println("::error::TESTFAIL " + cases.replace("\n", " | ").take(2500))
+                    val snippet = text.replace(Regex("\\s+"), " ")
+                    val idx = maxOf(snippet.indexOf("<failure"), snippet.indexOf("<error"))
+                    println("::error::TESTFAIL " + f.name + " " + snippet.substring(maxOf(0, idx - 300), minOf(snippet.length, idx + 1800)).replace("\n", " | "))
                 }
             }
     }
