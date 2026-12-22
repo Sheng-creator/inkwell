@@ -19,7 +19,6 @@ import com.radium.inkwell.data.db.dao.BookmarkDao
 import com.radium.inkwell.data.db.entity.BookmarkEntity
 import com.radium.inkwell.data.db.dao.ChapterDao
 import com.radium.inkwell.data.db.entity.BookEntity
-import com.radium.inkwell.data.db.entity.BookmarkEntity
 import com.radium.inkwell.data.db.entity.BookSourceHitEntity
 import com.radium.inkwell.data.db.entity.BookType
 import com.radium.inkwell.data.db.entity.ChapterEntity

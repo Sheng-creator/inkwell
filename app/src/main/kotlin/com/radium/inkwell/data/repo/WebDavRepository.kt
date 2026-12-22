@@ -432,14 +432,3 @@ private fun BookSourceEntity.toBackupSource() = BackupSource(
     id = id, name = name, enabled = enabled, json = json, updatedAt = updatedAt,
     sortOrder = sortOrder, groupName = groupName, deleted = deleted,
 )
-
-internal fun BookEntity.toBackupBook() = BackupBook(
-    id = id, type = type, title = title, author = author, intro = intro,
-    coverUrl = coverPath?.takeIf { type == BookType.NET },
-    localFileHash = localFileHash?.takeIf { type != BookType.NET },
-    sourceId = sourceId, bookUrl = bookUrl, tocUrl = tocUrl, totalChapters = totalChapters,
-    readChapterIndex = readChapterIndex, readCharOffset = readCharOffset, readAt = readAt,
-    pendingChapterTitle = pendingChapterTitle.takeIf { type == BookType.NET },
-    addedAt = addedAt, updatedAt = updatedAt, groupName = groupName, hidden = hidden,
-    deleted = deleted, removedFromShelf = removedFromShelf,
-)

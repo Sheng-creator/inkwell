@@ -55,7 +55,6 @@ val appModule = module {
     single { get<InkwellDb>().bookSourceHitDao() }
     single { get<InkwellDb>().replaceRuleDao() }
     single { get<InkwellDb>().readingStatDao() }
-    single { get<InkwellDb>().rssArticleDao() }
     single { get<InkwellDb>().syncBookmarkDao() }
     single { get<InkwellDb>().noteDao() }
     single { com.radium.inkwell.data.repo.ReadingStatsRepository(get(), get(), get()) }
