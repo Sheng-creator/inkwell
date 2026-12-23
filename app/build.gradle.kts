@@ -240,13 +240,14 @@ dependencies {
 
 // 把 base64 入库的 SharedView Kit AAR 解回二进制（理由见 dependencies 注释）。
 val decodeSharedViewKit by tasks.registering {
-    val encoded = layout.projectDirectory.file("libs/sharedview-kit-1.0.0.5.aar.b64")
-    val decoded = layout.projectDirectory.file("libs/sharedview-kit-1.0.0.5.aar")
-    inputs.file(encoded)
-    outputs.file(decoded)
+    // 配置期取成普通 File 再捕获：provider/layout 捕获会触发 configuration-cache 问题判构建失败。
+    val encodedFile = layout.projectDirectory.file("libs/sharedview-kit-1.0.0.5.aar.b64").asFile
+    val decodedFile = layout.projectDirectory.file("libs/sharedview-kit-1.0.0.5.aar").asFile
+    inputs.file(encodedFile)
+    outputs.file(decodedFile)
     doLast {
-        val text = encoded.asFile.readText().filterNot { it.isWhitespace() }
-        decoded.asFile.writeBytes(Base64.getDecoder().decode(text))
+        val text = encodedFile.readText().filterNot { it.isWhitespace() }
+        decodedFile.writeBytes(Base64.getDecoder().decode(text))
     }
 }
 tasks.named("preBuild") { dependsOn(decodeSharedViewKit) }
