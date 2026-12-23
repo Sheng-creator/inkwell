@@ -9,16 +9,15 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -35,6 +34,8 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -42,6 +43,7 @@ import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import com.radium.inkwell.data.db.entity.ReplaceRuleEntity
+import com.radium.inkwell.ui.components.AppIcons
 import com.radium.inkwell.ui.components.AppAlertDialog
 import com.radium.inkwell.ui.components.AppBottomSheet
 import com.radium.inkwell.ui.components.AppDropdownMenu
@@ -52,6 +54,7 @@ import com.radium.inkwell.ui.components.AppMenuItem
 import com.radium.inkwell.ui.components.AppScaffold
 import com.radium.inkwell.ui.components.AppSnackbarHost
 import com.radium.inkwell.ui.components.AppToolbar
+import com.radium.inkwell.ui.components.SelectionToolbar
 import com.radium.inkwell.ui.components.BackButton
 import com.radium.inkwell.ui.components.BatchAction
 import com.radium.inkwell.ui.components.BatchActionBar
@@ -64,6 +67,7 @@ import com.radium.inkwell.ui.components.Dimens
 import com.radium.inkwell.ui.components.EmptyState
 import com.radium.inkwell.ui.components.InlineTag
 import com.radium.inkwell.ui.components.ListSearchHeader
+import com.radium.inkwell.ui.components.LocalDialogConfirm
 import com.radium.inkwell.ui.components.SectionHeader
 import com.radium.inkwell.ui.components.SettingGroup
 import com.radium.inkwell.ui.components.SettingGroupPosition
@@ -84,17 +88,6 @@ import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.SnackbarHostState
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Add
-import top.yukonga.miuix.kmp.icon.extended.Blocklist
-import top.yukonga.miuix.kmp.icon.extended.Clear
-import top.yukonga.miuix.kmp.icon.extended.Close
-import top.yukonga.miuix.kmp.icon.extended.Delete
-import top.yukonga.miuix.kmp.icon.extended.Import
-import top.yukonga.miuix.kmp.icon.extended.Ok
-import top.yukonga.miuix.kmp.icon.extended.Search
-import top.yukonga.miuix.kmp.icon.extended.SelectAll
-import top.yukonga.miuix.kmp.icon.extended.Share
 import top.yukonga.miuix.kmp.theme.LocalContentColor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -143,28 +136,19 @@ fun ReplaceRuleScreen(
         }
     }
     AppScaffold(
+        avoidIme = true,
         // 两条都用窄栏（AppToolbar），不用 AppTopBar 的大标题折叠栏（同来源管理）：这页有多选态，
         // 上下文操作栏与常规栏来回切，高度不同进出多选就像跳了一下；大标题栏夹着搜索框也会忽高忽低
         containerColor = pageColor,
         topBar = {
             if (selectionMode) {
-                // HyperOS 编辑模式：顶栏只留 × · 已选 N 条 · 全选，批量动作在底部的操作条里（见 floatingToolbar）
-                AppToolbar(
-                    navigationIcon = {
-                        AppIconButton(onClick = viewModel::clearSelection) {
-                            Icon(MiuixIcons.Close, contentDescription = "退出多选")
-                        }
-                    },
+                SelectionToolbar(
+                    title = "已选 ${state.selected.size} 条",
                     containerColor = pageColor,
-                    actions = {
-                        AppIconButton(onClick = viewModel::selectAll) {
-                            Icon(MiuixIcons.SelectAll, contentDescription = "全选")
-                        }
-                    },
+                    onExit = viewModel::clearSelection,
+                    onSelectAll = viewModel::selectAll,
                     bottomContent = listHeader,
-                ) {
-                    ToolbarTitle("已选 ${state.selected.size} 条")
-                }
+                )
             } else AppToolbar(
                 navigationIcon = { BackButton(onClick = onBack) },
                 containerColor = pageColor,
@@ -175,7 +159,7 @@ fun ReplaceRuleScreen(
                             if (state.importLoading) {
                                 AppLoadingIndicator(color = LocalContentColor.current, size = Dimens.buttonSpinner)
                             } else {
-                                Icon(MiuixIcons.Import, contentDescription = "导入规则")
+                                Icon(AppIcons.Import, contentDescription = "导入规则")
                             }
                         }
                         AppDropdownMenu(
@@ -220,7 +204,7 @@ fun ReplaceRuleScreen(
             AnimatedVisibility(visible = !selectionMode, enter = bottomBarEnter(), exit = bottomBarExit()) {
                 FloatingActionButton(onClick = viewModel::newRule) {
                     // Miuix 的悬浮按钮不替内容设前景色，图标色自己给
-                    Icon(MiuixIcons.Add, contentDescription = "新建规则", tint = MiuixTheme.colorScheme.onPrimary)
+                    Icon(AppIcons.Add, contentDescription = "新建规则", tint = MiuixTheme.colorScheme.onPrimary)
                 }
             }
         },
@@ -230,10 +214,10 @@ fun ReplaceRuleScreen(
             BatchActionBar(
                 visible = selectionMode,
                 actions = listOf(
-                    BatchAction(MiuixIcons.Ok, "启用", onClick = { viewModel.setEnabledSelected(true) }),
-                    BatchAction(MiuixIcons.Blocklist, "禁用", onClick = { viewModel.setEnabledSelected(false) }),
-                    BatchAction(MiuixIcons.Share, "导出", onClick = viewModel::exportSelected),
-                    BatchAction(MiuixIcons.Delete, "删除", onClick = { confirmBatchDelete = true }, destructive = true),
+                    BatchAction(AppIcons.Ok, "启用", onClick = { viewModel.setEnabledSelected(true) }),
+                    BatchAction(AppIcons.Blocklist, "禁用", onClick = { viewModel.setEnabledSelected(false) }),
+                    BatchAction(AppIcons.Share, "导出", onClick = viewModel::exportSelected),
+                    BatchAction(AppIcons.Delete, "删除", onClick = { confirmBatchDelete = true }, destructive = true),
                 ),
                 onHeightChange = { batchBarHeight = it },
             )
@@ -244,7 +228,7 @@ fun ReplaceRuleScreen(
         } else if (state.rules.isEmpty()) {
             Box(Modifier.fillMaxSize().padding(padding)) {
                 EmptyState(
-                    icon = MiuixIcons.Clear,
+                    icon = AppIcons.Clear,
                     title = "还没有净化规则",
                     hint = "用来删掉正文里的广告、水印和防盗段落。" +
                         "支持导入阅读（Legado）格式的净化规则，链接和剪贴板在右上角",
@@ -255,23 +239,20 @@ fun ReplaceRuleScreen(
         } else if (state.visibleRules.isEmpty() && state.narrowed) {
             // 搜不到 / 筛完是空的：说一句并给出口，不是一片空白（同来源管理）
             EmptyState(
-                icon = MiuixIcons.Search,
+                icon = AppIcons.Search,
                 title = "没有符合条件的规则",
                 hint = "换个关键词，或放宽筛选条件",
                 actionLabel = "清除筛选",
                 onAction = viewModel::clearFilters,
-                modifier = Modifier.padding(padding).consumeWindowInsets(padding).imePadding(),
+                modifier = Modifier.padding(padding),
             )
         } else {
             // 只让开两侧：顶栏（连同压在下面的搜索、筛选）的高度垫在列表开头，列表滚到毛玻璃下面；
-            // 导航栏高度垫在末尾（见 AppScaffold）。顶栏里有搜索框：键盘弹起会盖住列表下半截，
-            // padding 里已含导航栏高度，标成已消费，免得键盘上方多一道空隙
+            // 导航栏高度垫在末尾，键盘弹出时由 AppScaffold 调整。
             LazyColumn(
                 Modifier
                     .fillMaxSize()
                     .padding(padding.horizontalOnly())
-                    .consumeWindowInsets(padding)
-                    .imePadding()
                     .pageScroll(),
                 contentPadding = PaddingValues(
                     top = padding.calculateTopPadding() + Dimens.gapS,
@@ -320,7 +301,7 @@ fun ReplaceRuleScreen(
             title = if (draft.id.isEmpty()) "新建净化规则" else "编辑净化规则",
             startAction = {
                 AppIconButton(onClick = { if (guarded) askDiscard = true else dismiss() }) {
-                    Icon(MiuixIcons.Close, contentDescription = "关闭")
+                    Icon(AppIcons.Close, contentDescription = "关闭")
                 }
             },
             // HyperOS 编辑面板的「✓」= 保存（从前是表单末尾右下角一个「保存」按钮，长表单得滚到底才找得到）。
@@ -332,7 +313,7 @@ fun ReplaceRuleScreen(
                     }
                 } else {
                     AppIconButton(onClick = viewModel::save, enabled = state.patternError == null) {
-                        Icon(MiuixIcons.Ok, contentDescription = "保存")
+                        Icon(AppIcons.Ok, contentDescription = "保存")
                     }
                 }
             },
@@ -362,6 +343,7 @@ fun ReplaceRuleScreen(
                     text = "这条规则的改动还没保存，关掉就没了。",
                     confirmText = "放弃",
                     dismissText = "继续编辑",
+                    closeOnConfirm = true,
                     onConfirm = {
                         askDiscard = false
                         discarding = true
@@ -395,6 +377,7 @@ fun ReplaceRuleScreen(
             text = "支持 Inkwell 与阅读（Legado）格式的净化规则链接，阅读分享出来的链接也行",
             confirmText = "导入",
             confirmEnabled = importUrl.isNotBlank(),
+            closeOnConfirm = true,
             onConfirm = {
                 viewModel.importFromUrl(importUrl)
                 dismissUrlImport()
@@ -404,6 +387,8 @@ fun ReplaceRuleScreen(
                     value = importUrl,
                     onValueChange = { importUrl = it },
                     placeholder = "https://…/replaceRule.json",
+                    onDone = LocalDialogConfirm.current,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
                 )
             },
         )
@@ -416,6 +401,7 @@ fun ReplaceRuleScreen(
             title = "删除规则",
             text = "删除选中的 $count 条规则？网络书已缓存章节中的通用净化结果会保留，可在阅读菜单重新获取本章。",
             confirmText = "删除",
+            closeOnConfirm = true,
             onConfirm = {
                 confirmBatchDelete = false
                 viewModel.deleteSelected()
@@ -454,7 +440,7 @@ private fun RuleRow(
                 modifier = Modifier.weight(1f, fill = false),
             )
             // 阅读页长按建的规则只对那一本书生效，列表里得看得出来，否则用户会纳闷「这条规则怎么在别的书里不管用」。
-            // 从前写在说明行最后，规则内容一长就被省略号吃掉了；挪到名字后面当标签（同订阅源的「网页」）
+            // 从前写在说明行最后，规则内容一长就被省略号吃掉了；挪到名字后面当标签
             if (rule.bookId.isNotEmpty()) InlineTag("本书专属", neutral = true)
         }
     }
@@ -505,15 +491,18 @@ private fun RuleRow(
  * 搜「正则」不该把开头那个类型标亮，它不是搜到这条的原因。
  */
 private fun ruleSummary(rule: ReplaceRuleEntity, query: String, accent: Color): AnnotatedString = buildAnnotatedString {
+    if (rule.scope.isNotBlank()) {
+        append("仅 ")
+        append(highlightMatches(rule.scope, query, accent))
+        append("  ·  ")
+    }
     append(if (rule.isRegex) "正则  " else "文本  ")
     append(highlightMatches(rule.pattern, query, accent))
     if (rule.replacement.isNotEmpty()) {
         append("  →  ")
         append(highlightMatches(rule.replacement, query, accent))
-    }
-    if (rule.scope.isNotBlank()) {
-        append("  ·  仅 ")
-        append(highlightMatches(rule.scope, query, accent))
+    } else {
+        append("  →  删除")
     }
 }
 
@@ -537,7 +526,8 @@ private fun Editor(
         Modifier
             .fillMaxWidth()
             .heightIn(max = Dimens.sheetEditorMaxHeight)
-            .verticalScroll(rememberScrollState())
+            .pageScroll()
+            .verticalScroll(rememberScrollState(), overscrollEffect = null)
             // Miuix 面板铺到屏幕底、不替内容让导航栏：导航栏高度垫在滚动内容末尾（见 sheetBottomInset）
             .padding(bottom = Dimens.gapXXL + sheetBottomInset()),
         verticalArrangement = Arrangement.spacedBy(Dimens.gapM),
@@ -584,10 +574,15 @@ private fun Editor(
             onValueChange = { onChange(draft.copy(scope = it)) },
             label = "作用范围",
             modifier = field,
-            placeholder = "留空 = 所有来源；否则填来源名或域名，逗号分隔",
-            supportingText = if (draft.bookId.isEmpty())
-                "网络书已缓存的章节需在阅读菜单重新获取本章，才会应用通用规则的改动。"
-                else "本书专属规则会在阅读时应用，也对已缓存章节生效。",
+            placeholder = if (draft.bookId.isEmpty()) "书名、来源名或域名，多个用逗号分隔" else "仅本书",
+            supportingText = buildString {
+                if (draft.matchSimplified) append("按简体显示文本匹配，替换对应的原文。")
+                if (draft.bookId.isEmpty()) {
+                    append("留空适用于所有书。EPUB 等本地书可填完整书名。网络书已缓存的章节需重新获取。")
+                } else {
+                    append("本书专属规则会在阅读时应用，也对已缓存章节生效。")
+                }
+            },
             singleLine = true,
         )
 

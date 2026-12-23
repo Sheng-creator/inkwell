@@ -8,6 +8,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import okio.Buffer
+import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Before
 import kotlin.test.Test
@@ -47,6 +48,144 @@ class BookSourceEngineTest {
 
     private fun source(): BookSourceRule = BookSourceRule.fromJson(sourceJson(base))
 
+    @Test
+    fun `prepared rules preserve discovery requests chapter order and cleaned content`() = runBlocking {
+        val original = source()
+        val legacy = original.copy(
+            bookSourceUrl = "$base#existing",
+            searchUrl = """/search,{"method":"POST","body":"q={{key}}&page={{page}}"}""",
+            exploreUrl = "分组::&&分类::/list/{{page - 1}}.html",
+            ruleExplore = SearchRuleSet(),
+            ruleToc = original.ruleToc!!.copy(chapterList = "-@css:ul.chapters li a"),
+            ruleContent = original.ruleContent!!.copy(
+                content = "id.content@html##宁静##安静",
+                replaceRegex = "##(本站)广告.*##\n##(远)山##\$1方",
+            ),
+        )
+        val native = legacy.copy().also(BookSourceRule::prepareNativeRules)
+        val plan = checkNotNull(native.nativeRules)
+        assertTrue(plan.list(tocListExpression(native.ruleToc!!.chapterList!!)) is HtmlSelection)
+        assertEquals(legacy.toJson(), native.toJson())
+        assertEquals(legacy.id, native.id)
+        assertEquals(legacy.explore, native.explore)
+        assertEquals(listOf("分组", "分类"), native.explore.map { it.name })
+
+        val oldEngine = engine()
+        val newEngine = engine()
+        assertEquals(oldEngine.search(legacy, "甲&乙", 2), newEngine.search(native, "甲&乙", 2))
+        val oldSearch = server.takeRequest()
+        val newSearch = server.takeRequest()
+        assertEquals("POST", newSearch.method)
+        assertEquals(oldSearch.path, newSearch.path)
+        assertEquals(oldSearch.body.readUtf8(), newSearch.body.readUtf8())
+        assertEquals(oldSearch.getHeader("User-Agent"), newSearch.getHeader("User-Agent"))
+
+        assertEquals(oldEngine.explore(legacy, 1, 2), newEngine.explore(native, 1, 2))
+        assertEquals("/list/1.html", server.takeRequest().path)
+        assertEquals("/list/1.html", server.takeRequest().path)
+        val detail = newEngine.getDetail(native, "$base/book/1")
+        assertEquals(oldEngine.getDetail(legacy, "$base/book/1"), detail)
+        val toc = newEngine.getToc(native, detail.tocUrl)
+        assertEquals(oldEngine.getToc(legacy, detail.tocUrl), toc)
+        assertEquals("$base/chap/1", toc.last().url)
+        val content = newEngine.getContent(native, toc.last().url)
+        assertEquals(oldEngine.getContent(legacy, toc.last().url), content)
+        val paragraphs = content.elements.filterIsInstance<ContentElement.Paragraph>().map { it.text }
+        assertTrue(paragraphs.any { "安静" in it })
+        assertTrue(paragraphs.any { "远方" in it })
+        assertTrue(paragraphs.none { "广告" in it })
+        assertEquals(ContentElement.Image("$base/img/scene.jpg"), content.elements.last())
+    }
+
+    @Test
+    fun `unsupported stage leaves the whole source on Legado and edits are checked again`() = runBlocking {
+        val original = source()
+        val legacy = original.copy(ruleContent = original.ruleContent!!.copy(
+            content = "@js:'<p>script chapter</p>'",
+            nextContentUrl = null,
+        )).also(BookSourceRule::prepareNativeRules)
+        assertNull(legacy.nativeRules)
+        assertEquals(
+            listOf(ContentElement.Paragraph("script chapter")),
+            engine().getContent(legacy, "$base/chap/1").elements,
+        )
+        val replacement = legacy.copy(ruleContent = original.ruleContent).also(BookSourceRule::prepareNativeRules)
+        assertTrue(replacement.nativeRules != null)
+        assertNull(legacy.nativeRules)
+    }
+
+    @Test
+    fun `prepared expressions keep JSON inference and fallback order`() = runBlocking {
+        val legacy = source().copy(
+            ruleBookInfo = BookInfoRuleSet(
+                init = "data", name = "missing||book_name", author = "$.author", tocUrl = "{{$.toc}}",
+            ),
+            ruleToc = TocRuleSet("chapters", "t", "{$.u}"),
+        )
+        val native = legacy.copy().also(BookSourceRule::prepareNativeRules)
+        assertTrue(native.nativeRules?.list("chapters") is InferredSelection)
+        val detail = engine().getDetail(native, "$base/api/info")
+        assertEquals("接口小说", detail.title)
+        assertEquals(engine().getDetail(legacy, "$base/api/info"), detail)
+        val toc = engine().getToc(native, detail.tocUrl)
+        assertEquals(listOf("第一章 起", "第二章 承"), toc.map { it.title })
+        assertEquals("$base/api/c/1", toc.first().url)
+        assertEquals(engine().getToc(legacy, detail.tocUrl), toc)
+    }
+
+    @Test
+    fun `compiled XPath and declared variables keep detail results and bindings`() = runBlocking {
+        val legacy = source().copy(ruleBookInfo = BookInfoRuleSet(
+            init = """@put:{title:"//h1/text()", target:"@@a.toc@href"}""",
+            name = "@get:{title}",
+            author = "@XPath://meta[@name='author']/@content",
+            intro = "简介 {{@@div.intro@text}}",
+            tocUrl = "@get:{target}",
+        ))
+        val native = legacy.copy().also(BookSourceRule::prepareNativeRules)
+        val plan = checkNotNull(native.nativeRules)
+        assertTrue(plan.field("@get:{title}") is StoredSourceVariable)
+        val detail = engine().getDetail(native, "$base/book/1")
+        assertEquals("魔道修真", detail.title)
+        assertEquals("青衫", detail.author)
+        assertEquals("简介 一个平凡少年踏上修真之路。", detail.intro)
+        assertEquals("$base/book/1/toc", detail.tocUrl)
+        assertEquals(engine().getDetail(legacy, "$base/book/1"), detail)
+    }
+
+    @Test
+    fun `template matches legacy missing bindings and joined cleanup`() {
+        val evaluator = RuleEvaluator()
+        val cases = listOf(
+            "/books/{$.id}/{$.absent}" to "/books/7/{$.absent}",
+            "{$.absent}" to null,
+            "{{$.tags[*]##\\n##·}}" to "甲·乙",
+            "{{baseUrl}}/book/{{$.id}}" to "$base/book/7",
+        )
+        val context = EvalContext.page("""{"id":7,"tags":["甲","乙"]}""", base)
+        for ((expression, expected) in cases) {
+            val source = source().copy(ruleContent = ContentRuleSet(expression))
+            source.prepareNativeRules()
+            val compiled = checkNotNull(source.nativeRules?.field(expression))
+            assertEquals(expected, evaluator.evalToString(compiled, context))
+            assertEquals(
+                evaluator.evalToString(LegadoRuleAnalyzer.analyze(expression), context),
+                evaluator.evalToString(compiled, context),
+            )
+        }
+    }
+
+    @Test
+    fun `variable driven selectors and script expressions keep using Legado`() {
+        val original = source()
+        val dynamicSelector = original.copy(ruleToc = original.ruleToc!!.copy(chapterList = "@get:{selector}"))
+        val script = original.copy(ruleContent = ContentRuleSet("{{Date.now()}}"))
+        for (source in listOf(dynamicSelector, script)) {
+            source.prepareNativeRules()
+            assertNull(source.nativeRules)
+        }
+    }
+
     // ---- jsLib：书源的公共脚本库 ----
 
     @Test
@@ -60,7 +199,123 @@ class BookSourceEngineTest {
         assertEquals(2, result.items.size)
     }
 
+    @Test
+    fun `search reports a key rewritten by the URL script and keeps fetch timing separate`() = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setBody(SEARCH_PAGE).setBodyDelay(120, TimeUnit.MILLISECONDS)
+        }
+        val source = searchSource(
+            """<js>
+                var parts = splitKey(key);
+                key = parts[0];
+                '/search?title=' + encodeURIComponent(key) + '&source=' + parts[1] + '&page={{page}}'
+            </js>""",
+        ).copy(jsLib = "function splitKey(input) { return String(input).split('@'); }")
+        val engine = engine()
+        val timing = SearchPageTiming()
+        val result = engine.search(source, "魔道修真@a", page = 2, timing = timing)
+        val request = server.takeRequest().requestUrl!!
+
+        assertEquals("魔道修真", request.queryParameter("title"))
+        assertEquals("a", request.queryParameter("source"))
+        assertEquals("2", request.queryParameter("page"))
+        assertEquals("魔道修真", result.rewrittenKeyword)
+        assertEquals(2, result.items.size)
+        assertTrue(result.hasMore)
+        assertTrue(timing.requestSetupMs != null)
+        assertTrue((timing.fetchMs ?: -1) >= 100)
+        assertTrue(timing.parseMs != null)
+        assertNull(engine.search(searchSource("/s?q={{key}}"), "原样@保留").rewrittenKeyword)
+    }
+
+    @Test
+    fun `search timing leaves parsing absent when the fetch fails`() = runBlocking {
+        val timing = SearchPageTiming()
+        assertFailsWith<SourceHttpClient.HttpStatusException> {
+            engine().search(searchSource("/missing"), "test", timing = timing)
+        }
+        assertTrue(timing.requestSetupMs != null)
+        assertTrue(timing.fetchMs != null)
+        assertNull(timing.parseMs)
+    }
+
     // ---- 全链路 ----
+
+    @Test
+    fun `五六中文搜索精确命中跳到详情页时从同一响应取书名`() = runBlocking {
+        val src = source().copy(
+            searchUrl = "/exact?q={{key}}&page={{page}}",
+            ruleSearch = SearchRuleSet(
+                bookList = "class.grid@id.nr", name = "tag.td.0@tag.a@text", bookUrl = "tag.td.0@tag.a@href",
+            ),
+            ruleBookInfo = BookInfoRuleSet(name = "id.info@h1@text", author = "id.info@tag.p.0@text", coverUrl = "img@src"),
+        )
+        val page = engine().search(src, "三国演义")
+        val book = page.items.single()
+        assertEquals("三国演义", book.title)
+        assertEquals("罗贯中", book.author)
+        assertEquals("$base/book/sanguo", book.bookUrl)
+        assertEquals("$base/book/cover.jpg", book.coverUrl)
+        assertFalse(page.hasMore)
+        assertEquals(2, server.requestCount) // 搜索和 HTTP 跳转，无额外详情请求
+        assertEquals(book.title, engine().search(src, "罗贯中").items.single().title)
+        assertTrue(engine().search(src, "站点会将不存在的书跳转到推荐书").items.isEmpty())
+    }
+
+    @Test
+    fun `同一地址直接返回详情的 POST 搜索结果可以重新打开`() = runBlocking {
+        val src = source().copy(
+            searchUrl = """/direct,{"method":"POST","body":"q={{key}}","headers":{"X-Book":"yes"}}""",
+            ruleBookInfo = BookInfoRuleSet(init = "id.info", name = "h1@text"),
+        )
+        val eng = engine()
+        val book = eng.search(src, "三国演义").items.single()
+        assertEquals("三国演义", eng.getDetail(src, book.bookUrl, book.variables).title)
+        repeat(2) {
+            val request = server.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("yes", request.getHeader("X-Book"))
+            assertEquals("q=%E4%B8%89%E5%9B%BD%E6%BC%94%E4%B9%89", request.body.readUtf8())
+        }
+    }
+
+    @Test
+    fun `public POST redirect can use its final URL only if it landed with GET`() = runBlocking {
+        for (code in listOf(302, 307, 308)) {
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = when (request.path) {
+                    "/lookup" -> MockResponse().setResponseCode(code).setHeader("Location", "/book/sanguo")
+                    else -> if (request.method == (if (code == 302) "GET" else "POST")) {
+                        MockResponse().setBody("<h1>三国演义</h1>")
+                    } else MockResponse().setResponseCode(405)
+                }
+            }
+            val src = source().copy(
+                searchUrl = """/lookup,{"method":"POST","body":"q={{key}}"}""",
+                ruleBookInfo = BookInfoRuleSet(name = "h1@text"),
+            )
+            val book = engine().search(src, "三国演义").items.single()
+            if (code == 302) assertEquals("$base/book/sanguo", book.bookUrl)
+            assertEquals(book.title, engine().getDetail(src, book.bookUrl).title)
+        }
+    }
+
+    @Test
+    fun `真正的空搜索和已有列表节点的无效条目都不产生详情命中`() = runBlocking {
+        val src = source().copy(
+            searchUrl = "/book/empty",
+            ruleBookInfo = BookInfoRuleSet(name = "id.info@h1@text"),
+        )
+        assertTrue(engine().search(src, "三国演义").items.isEmpty())
+        val genericHeading = src.copy(searchUrl = "/no-results", ruleBookInfo = BookInfoRuleSet(name = "h1@text"))
+        assertTrue(engine().search(genericHeading, "三国演义").items.isEmpty())
+        val brokenList = src.copy(
+            searchUrl = "/book/sanguo",
+            ruleSearch = SearchRuleSet(bookList = "id.info@h1", name = "text", bookUrl = "a@href"),
+        )
+        assertTrue(engine().search(brokenList, "三国演义").items.isEmpty())
+    }
 
     @Test
     fun `full chain search detail toc content`() = runBlocking {
@@ -134,6 +389,74 @@ class BookSourceEngineTest {
         assertEquals("第五章 大结局", toc[0].title)
         assertEquals("第一章 山村少年", toc[4].title)
         assertEquals(listOf(0, 1, 2, 3, 4), toc.map { it.index })
+    }
+
+    @Test
+    fun `toc resolves relative links from each redirected page and preserves request options`() = runBlocking {
+        val chapterOptions = """,{"method":"POST","body":"id=1"}"""
+        val absoluteChapter = "$base/fixed/2?x=a%2Fb#part"
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/toc-entry" -> MockResponse().setResponseCode(302).setHeader("Location", "/book/dir/first")
+                "/book/dir/first" -> MockResponse().setBody(
+                    """
+                    <a class="chapter" href='../chap/one%20part?q=a%2Fb#point$chapterOptions'>第一章</a>
+                    <a class="chapter" href="$absoluteChapter">第二章</a>
+                    <a class="next" href='../next/page,{"method":"POST","body":"page=2"}'>下页</a>
+                    """.trimIndent(),
+                )
+                "/book/next/page" -> MockResponse().setResponseCode(307).setHeader("Location", "/archive/2026/next")
+                "/archive/2026/next" -> MockResponse().setBody(
+                    """
+                    <a class="chapter" href="$absoluteChapter">重复的第二章</a>
+                    <a class="chapter" href="./third#end">第三章</a>
+                    """.trimIndent(),
+                )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val legacy = source().copy(ruleToc = TocRuleSet("a.chapter", "text", "href", nextTocUrl = "a.next@href"))
+        val native = legacy.copy().also(BookSourceRule::prepareNativeRules)
+        assertTrue(native.usesNativeRules)
+
+        for (rule in listOf(legacy, native)) {
+            val toc = engine().getToc(rule, "$base/toc-entry")
+            assertEquals(listOf(0, 1, 2), toc.map { it.index })
+            assertEquals(listOf("第一章", "第二章", "第三章"), toc.map { it.title })
+            assertEquals(
+                listOf("$base/book/chap/one%20part?q=a%2Fb#point$chapterOptions", absoluteChapter, "$base/archive/2026/third#end"),
+                toc.map { it.url },
+            )
+            val requests = List(4) { checkNotNull(server.takeRequest(1, TimeUnit.SECONDS)) }
+            assertEquals(listOf("GET", "GET", "POST", "POST"), requests.map { it.method })
+            assertEquals(listOf("page=2", "page=2"), requests.takeLast(2).map { it.body.readUtf8() })
+        }
+    }
+
+    @Test
+    fun `native toc reuses read-only context and isolates variables written by each chapter`() = runBlocking {
+        val inherited = mapOf("caption" to "书级标题")
+        val tocRule = TocRuleSet("class.chap", "@get:{caption}", "tag.a@href")
+        val readOnly = source().copy(ruleToc = tocRule).also(BookSourceRule::prepareNativeRules)
+        val withWrites = readOnly.copy(ruleToc = tocRule.copy(
+            chapterUrl = """tag.a@href@put:{"caption":"tag.a@data-cid"}""",
+        )).also(BookSourceRule::prepareNativeRules)
+        assertEquals(true, readOnly.nativeRules?.isReadOnly)
+        assertEquals(false, withWrites.nativeRules?.isReadOnly)
+
+        val eng = engine()
+        val tocUrl = "$base/vartoc"
+        val shared = eng.getToc(readOnly, tocUrl, variables = inherited)
+        val isolated = eng.getToc(withWrites, tocUrl, variables = inherited)
+        assertEquals(
+            listOf(RemoteChapter(0, "书级标题", "$base/vchap/1"), RemoteChapter(1, "书级标题", "$base/vchap/2")),
+            shared,
+        )
+        assertEquals(shared, isolated.map { it.copy(variable = "") })
+        assertEquals(
+            listOf(mapOf("caption" to "c101"), mapOf("caption" to "c202")),
+            isolated.map { SourceVariables.decode(it.variable) },
+        )
     }
 
     @Test
@@ -418,6 +741,10 @@ class BookSourceEngineTest {
         override fun dispatch(request: RecordedRequest): MockResponse {
             val path = request.path ?: return MockResponse().setResponseCode(404)
             return when {
+                path.startsWith("/exact?") -> MockResponse().setResponseCode(302).setHeader("Location", "/book/sanguo")
+                path == "/book/sanguo" -> html("""<div id="info"><h1>三国演义</h1><p>罗贯中</p><img src="cover.jpg"></div>""")
+                path == "/no-results" -> html("<h1>没有找到相关的书</h1>")
+                path == "/direct" && request.method == "POST" -> html("""<div id="info"><h1>三国演义</h1></div>""")
                 path.startsWith("/search") -> html(SEARCH_PAGE)
                 path == "/book/1" -> html(DETAIL_PAGE)
                 path == "/book/empty" -> html("<html><body><p>无书名页</p></body></html>")

@@ -1,16 +1,70 @@
 package com.radium.inkwell.data.repo
 
+import com.radium.inkwell.core.webdav.nativeTextHash
+
 import com.radium.inkwell.core.model.ChapterContent
 import com.radium.inkwell.core.model.ContentElement
+import com.radium.inkwell.core.model.InlineImage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.test.runTest
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ChapterContentCacheTest {
+    private fun ChapterContentCache.clearStorage(id: String, includeProtected: Boolean): Boolean {
+        val target = storage(listOf(id)).targets.singleOrNull() ?: return false
+        return clearStorage(target, includeProtected)
+    }
+
+    private fun ChapterContentCache.pruneBehindProgress(
+        bookId: String,
+        readChapterIndex: Int,
+        chapterUrls: List<String?>,
+        maxAgeMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ) = pruneBehindProgress(
+        bookId, readChapterIndex,
+        chapterUrls.mapIndexed { index, url -> com.radium.inkwell.data.db.dao.CacheChapter(index, url, true) },
+        maxAgeMs, nowMs,
+    )
+
+    @Test
+    fun `native chapter digest and layout survive a cold cache read`() {
+        val url = "https://ex.com/1.html"
+        val title = "例章👋"
+        val chapter = ChapterContent(listOf(
+            ContentElement.Paragraph("第一行\n👋\r\n第二行",
+                listOf(InlineImage(6, ContentElement.Image("https://ex.com/inline.png", "插图"), spaceAfter = true))),
+            ContentElement.Divider,
+            ContentElement.Heading(2, "第三行\n第四行"),
+            ContentElement.Paragraph("\u0001J原样"),
+        ))
+        cache.write("b1", url, chapter)
+        val entry = ChapterContentCache(root).readEntry("b1", url)!!
+        assertTrue(entry.lossless)
+        assertEquals(chapter.elements, entry.content.elements)
+        assertEquals(nativeTextHash(title, chapter.elements), nativeTextHash(title, entry.content.elements))
+
+        File(root, "b1").listFiles()!!.single { it.extension == "txt" }.writeText("\u0001V5\n旧段落\nIMG:https://ex.com/old.png")
+        val legacy = cache.readEntry("b1", url)!!
+        assertTrue(legacy.withImages)
+        assertFalse(legacy.lossless)
+        assertEquals(2, legacy.content.elements.size)
+    }
+
+    @Test
+    fun resumedPlanRetainsOnlyExistingTargetsInOriginalOrder() {
+        val saved = OfflinePlan("source", "book", listOf("b", "removed", "a"))
+        assertEquals(listOf("b", "a"), saved.currentTargets(setOf("a", "b", "new")).urls)
+        assertTrue(saved.currentTargets(setOf("new")).urls.isEmpty())
+    }
 
     private val root: File = Files.createTempDirectory("cache-test").toFile()
     private val cache = ChapterContentCache(root)
@@ -24,6 +78,68 @@ class ChapterContentCacheTest {
             ContentElement.Paragraph("正文第二段。"),
         )
     )
+
+    @Test
+    fun `offline plans survive a new cache instance and follow cache invalidation`() {
+        val epoch = cache.epoch("b1")
+        assertTrue(cache.writeOfflinePlan("b1", "original range", epoch))
+        assertTrue(cache.writeOfflinePlan("b1", "missing chapters", epoch, textOnly = true))
+        val reopened = ChapterContentCache(root)
+        assertEquals("original range", reopened.readOfflinePlan("b1"))
+        assertEquals("missing chapters", reopened.readOfflinePlan("b1", textOnly = true))
+        assertFalse(reopened.hasAny("b1"))
+        cache.clearOfflinePlan("b1", epoch, textOnly = true)
+        assertNull(reopened.readOfflinePlan("b1", textOnly = true))
+        assertEquals("original range", reopened.readOfflinePlan("b1"))
+        assertTrue(cache.writeOfflinePlan("b1", "new range", epoch, textOnly = true))
+        cache.clear("b1")
+        assertFalse(cache.writeOfflinePlan("b1", "stale range", epoch))
+        assertNull(reopened.readOfflinePlan("b1"))
+        assertNull(reopened.readOfflinePlan("b1", textOnly = true))
+    }
+
+    @Test
+    fun `offline images continue after a failure and retry only the missing image`() = runTest {
+        val broken = "https://ex.com/missing.jpg"
+        val valid = "https://ex.com/valid.jpg"
+        val chapter = ChapterContent(listOf(ContentElement.Image(broken), ContentElement.Image(valid)))
+        val calls = mutableListOf<String>()
+        val epoch = cache.epoch("b1")
+
+        assertFalse(cache.cacheOfflineImages("b1", chapter, epoch) {
+            calls += it
+            if (it == broken) throw IOException("404")
+            byteArrayOf(1)
+        })
+        assertEquals(listOf(broken, valid), calls)
+        assertFalse(cache.hasImage("b1", broken))
+        assertTrue(cache.hasImage("b1", valid))
+
+        calls.clear()
+        assertTrue(cache.cacheOfflineImages("b1", chapter, epoch) {
+            calls += it
+            byteArrayOf(2)
+        })
+        assertEquals(listOf(broken), calls)
+    }
+
+    @Test
+    fun `offline images stop after cancellation or cache invalidation`() = runTest {
+        val chapter = ChapterContent(listOf(ContentElement.Image("a.jpg"), ContentElement.Image("b.jpg")))
+        val epoch = cache.epoch("b1")
+        assertFailsWith<CancellationException> {
+            cache.cacheOfflineImages("b1", chapter, epoch) { throw CancellationException() }
+        }
+
+        val calls = mutableListOf<String>()
+        assertFalse(cache.cacheOfflineImages("b1", chapter, epoch) {
+            calls += it
+            cache.clear("b1")
+            byteArrayOf(1)
+        })
+        assertEquals(listOf("a.jpg"), calls)
+        assertFalse(cache.hasImage("b1", "a.jpg"))
+    }
 
     /**
      * 缓存里躺的是**解析结果**，不是原始 HTML —— 解析器修好了，磁盘上那份旧结果并不会
@@ -93,7 +209,7 @@ class ChapterContentCacheTest {
     fun `旧缓存补图退避不会挡正文，且不覆盖先完成的刷新`() {
         val url = "https://ex.com/1.html"
         cache.write("b1", url, content)
-        File(root, "b1").listFiles()!!.single().writeText("\u0001V4\n旧正文")
+        File(root, "b1").listFiles()!!.single { it.extension == "txt" }.writeText("\u0001V4\n旧正文")
         val epoch = cache.epoch("b1")
 
         assertEquals(ChapterContentCache.UpgradeClaim.CLAIMED, cache.claimTextOnlyUpgrade("b1", url, epoch, nowMs = 0))
@@ -114,7 +230,7 @@ class ChapterContentCacheTest {
     fun `旧缓存补图成功后使用新版，清理后旧任务不能重新写入`() {
         val url = "https://ex.com/1.html"
         cache.write("b1", url, content)
-        File(root, "b1").listFiles()!!.single().writeText("\u0001V4\n旧正文")
+        File(root, "b1").listFiles()!!.single { it.extension == "txt" }.writeText("\u0001V4\n旧正文")
         val epoch = cache.epoch("b1")
         assertTrue(cache.writeIfEpoch("b1", url, content, epoch, onlyTextOnly = true))
         assertEquals(content.elements, cache.read("b1", url)?.elements)
@@ -372,6 +488,78 @@ class ChapterContentCacheTest {
      * 同一本书隔一阵才清一次：进书、冷启动的全书架清理都先问 claimPrune。
      * 清理要把全书每章过一遍，几千章的书每次进书都来一遍，正撞在进书动画上。
      */
+    @Test
+    fun `completed offline and unclassified old books survive restart and default cleanup`() {
+        val url = "https://example.com/chapter"
+        for (book in listOf("auto", "legacy", "offline", "search")) {
+            cache.write(book, url, content)
+            cache.writeImage(book, "img", byteArrayOf(1, 2, 3))
+        }
+        assertTrue(root.resolve("legacy/.transient").delete())
+        val epoch = cache.epoch("offline")
+        assertTrue(cache.writeOfflinePlan("offline", "plan", epoch))
+        cache.clearOfflinePlan("offline", epoch)
+        assertTrue(cache.writeOfflinePlan("search", "plan", cache.epoch("search"), textOnly = true))
+        val next = ChapterContentCache(root)
+        val usage = next.storage(listOf("auto", "legacy", "offline", "search"))
+        assertEquals(1, usage.temporary.books)
+        assertEquals(2, usage.protected.books)
+        assertEquals(1, usage.unfinished.books)
+        assertEquals(12L, usage.total.images)
+        for (id in listOf("legacy", "offline", "search")) {
+            assertFalse(next.clearStorage(id, includeProtected = false))
+            next.pruneBehindProgress(id, 1, listOf(url), 1L, Long.MAX_VALUE)
+            assertEquals(content, next.read(id, url))
+            assertTrue(next.hasImage(id, "img"))
+        }
+        assertFalse(next.clearStorage("search", includeProtected = true))
+        next.clearOfflinePlan("search", next.epoch("search"), textOnly = true)
+        assertTrue(next.isReclaimable("search"))
+        val before = next.storage(listOf("auto")).targets.single()
+        assertTrue(next.writeOfflinePlan("auto", "new", next.epoch("auto")))
+        next.clearOfflinePlan("auto", next.epoch("auto"))
+        assertFalse(next.clearStorage(before, includeProtected = true))
+        assertTrue(next.has("auto", url))
+        assertTrue(next.clearStorage("offline", includeProtected = true))
+        assertFalse(next.has("offline", url))
+        assertTrue(next.has("legacy", url))
+    }
+
+    @Test
+    fun `storage clear invalidates stale writes and records interrupted cleanup`() {
+        val epoch = cache.epoch("a")
+        cache.write("a", "url", content)
+        assertTrue(cache.clearStorage("a", includeProtected = false))
+        assertFalse(cache.writeIfEpoch("a", "url", content, epoch))
+        assertFalse(cache.writeImageIfEpoch("a", "img", byteArrayOf(1), epoch))
+        val reopened = ChapterContentCache(root)
+        assertTrue(reopened.needsRepair("a"))
+        reopened.repaired("a")
+        assertFalse(cache.needsRepair("a"))
+    }
+
+    @Test
+    fun `duplicate upcoming chapter retains its shared file even with sparse indices`() {
+        cache.write("b", "u", content)
+        val rows = listOf(0, Int.MAX_VALUE).map { com.radium.inkwell.data.db.dao.CacheChapter(it, "u", true) }
+        assertTrue(cache.pruneBehindProgress("b", 1, rows, 1L, Long.MAX_VALUE).isEmpty())
+        assertTrue(cache.has("b", "u"))
+    }
+
+    @Test
+    fun `active reader refreshes both text and image after multiple expiry periods`() {
+        cache.write("b", "chapter", content)
+        cache.writeImage("b", "image", byteArrayOf(2))
+        val files = root.resolve("b").walk().filter { it.extension == "txt" || it.parentFile.name == "img" }.toList()
+        assertEquals(2, files.size)
+        repeat(2) {
+            files.forEach { assertTrue(it.setLastModified(1_700_000_000_000)) }
+            assertEquals(content, cache.read("b", "chapter"))
+            assertTrue(cache.readImage("b", "image")!!.isNotEmpty())
+            files.forEach { assertTrue(it.lastModified() > 1_700_000_000_000) }
+        }
+    }
+
     @Test
     fun `同一本书半天里只清一次，别的书不受影响`() {
         val hour = 3_600_000L

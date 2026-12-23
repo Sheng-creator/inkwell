@@ -6,18 +6,22 @@ import androidx.room3.migration.Migration
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.execSQL
 import com.radium.inkwell.data.db.dao.BookDao
+import com.radium.inkwell.data.db.dao.BookmarkDao
 import com.radium.inkwell.data.db.dao.BookSourceDao
 import com.radium.inkwell.data.db.dao.BookSourceHitDao
 import com.radium.inkwell.data.db.dao.ChapterDao
+import com.radium.inkwell.data.db.dao.NoteDao
+import com.radium.inkwell.data.db.dao.SyncBookmarkDao
 import com.radium.inkwell.data.db.dao.ReplaceRuleDao
-import com.radium.inkwell.data.db.dao.RssArticleDao
-import com.radium.inkwell.data.db.dao.RssSourceDao
 import com.radium.inkwell.data.db.dao.ReadingStatDao
 import com.radium.inkwell.data.db.dao.SourceReadHealthDao
 import com.radium.inkwell.data.db.entity.BookEntity
+import com.radium.inkwell.data.db.entity.BookmarkEntity
 import com.radium.inkwell.data.db.entity.BookSourceEntity
 import com.radium.inkwell.data.db.entity.BookSourceHitEntity
 import com.radium.inkwell.data.db.entity.ChapterEntity
+import com.radium.inkwell.data.db.entity.NoteEntity
+import com.radium.inkwell.data.db.entity.SyncBookmarkEntity
 import com.radium.inkwell.data.db.entity.ReplaceRuleEntity
 import com.radium.inkwell.data.db.entity.RssArticleEntity
 import com.radium.inkwell.data.db.entity.RssSourceEntity
@@ -35,22 +39,132 @@ import com.radium.inkwell.data.db.entity.SourceReadHealthEntity
         ReadingStatEntity::class,
         RssArticleEntity::class,
         SourceReadHealthEntity::class,
+        BookmarkEntity::class,
+        SyncBookmarkEntity::class,
+        NoteEntity::class,
     ],
-    version = 23,
+    // 32 = 上游 30（bookmark 表）+ 本地同步书签 31（bookmarks 表）+ 笔记 32（notes 表）。
+    // 本地旧版 DB 是 29（bookmarks/notes 已在、缺上游 28/29 的两列），靠 MIGRATION_29_30
+    // 里的守卫式补列对齐，数据一行不动。
+    version = 32,
     exportSchema = true,
 )
 abstract class InkwellDb : RoomDatabase() {
     abstract fun bookDao(): BookDao
+    abstract fun bookmarkDao(): BookmarkDao
     abstract fun chapterDao(): ChapterDao
     abstract fun bookSourceDao(): BookSourceDao
     abstract fun bookSourceHitDao(): BookSourceHitDao
     abstract fun replaceRuleDao(): ReplaceRuleDao
-    abstract fun rssSourceDao(): RssSourceDao
     abstract fun readingStatDao(): ReadingStatDao
-    abstract fun rssArticleDao(): RssArticleDao
     abstract fun sourceReadHealthDao(): SourceReadHealthDao
+    abstract fun syncBookmarkDao(): SyncBookmarkDao
+    abstract fun noteDao(): NoteDao
 
     companion object {
+        /**
+         * 笔记落库：锚在长按选区上（章 + 原文起止偏移），带软删墓碑，为多端同步预留。
+         * 纯新增表，老数据一行不动。语句逐字照抄 Room 生成风格。
+         * （本地旧版里这是 28→29；合并上游 0.6.8 后改号 31→32，IF NOT EXISTS 让
+         * 已经有 notes 表的本地旧库空转通过。）
+         */
+        val MIGRATION_31_32 = object : Migration(31, 32) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `notes` (`id` TEXT NOT NULL, `bookId` TEXT NOT NULL, " +
+                        "`chapterIndex` INTEGER NOT NULL, `charOffsetStart` INTEGER NOT NULL, `charOffsetEnd` INTEGER NOT NULL, " +
+                        "`chapterTitle` TEXT NOT NULL, `excerpt` TEXT NOT NULL, `noteText` TEXT NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                        "`deletedAt` INTEGER, PRIMARY KEY(`id`))",
+                )
+                connection.execSQL("CREATE INDEX IF NOT EXISTS `idx_notes_bookId` ON `notes` (`bookId`)")
+            }
+        }
+
+        /**
+         * 同步书签落库：带软删墓碑（deletedAt），为多端同步 LWW 预留；与上游 0.6.7 的
+         * 本机书签（bookmark 表）是两套，互不干扰。纯新增表，老数据一行不动。
+         * （本地旧版里这是 27→28；合并上游 0.6.8 后改号 30→31，理由同 [MIGRATION_31_32]。）
+         */
+        val MIGRATION_30_31 = object : Migration(30, 31) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `bookmarks` (`id` TEXT NOT NULL, `bookId` TEXT NOT NULL, " +
+                        "`chapterIndex` INTEGER NOT NULL, `charOffset` INTEGER NOT NULL, `chapterTitle` TEXT NOT NULL, " +
+                        "`excerpt` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                        "`deletedAt` INTEGER, PRIMARY KEY(`id`))",
+                )
+                connection.execSQL("CREATE INDEX IF NOT EXISTS `idx_bookmarks_bookId` ON `bookmarks` (`bookId`)")
+            }
+        }
+
+        val MIGRATION_29_30 = object : Migration(29, 30) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                // 本地旧版 DB 29 是另一条线（bookmarks/notes 已建、没走过上游 27→28/28→29），
+                // 缺 customTitle/pendingChapterTitle 两列；守卫式补上，上游正常升级的库已有这两列、
+                // ALTER 会抛 duplicate column，吞掉即可。
+                runCatching { connection.execSQL("ALTER TABLE book ADD COLUMN customTitle TEXT") }
+                runCatching { connection.execSQL("ALTER TABLE book ADD COLUMN pendingChapterTitle TEXT") }
+                connection.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS bookmark (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        bookId TEXT NOT NULL,
+                        chapterIndex INTEGER NOT NULL,
+                        chapterUrl TEXT NOT NULL,
+                        chapterTitle TEXT NOT NULL,
+                        charOffset INTEGER NOT NULL,
+                        endOffset INTEGER NOT NULL,
+                        excerpt TEXT NOT NULL,
+                        createdAt INTEGER NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                connection.execSQL("CREATE INDEX IF NOT EXISTS index_bookmark_bookId_createdAt ON bookmark(bookId, createdAt)")
+                connection.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS index_bookmark_anchor " +
+                        "ON bookmark(bookId, chapterIndex, chapterUrl, charOffset, endOffset)",
+                )
+            }
+        }
+
+        val MIGRATION_28_29 = object : Migration(28, 29) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE book ADD COLUMN pendingChapterTitle TEXT")
+            }
+        }
+
+        val MIGRATION_27_28 = object : Migration(27, 28) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE book ADD COLUMN customTitle TEXT")
+            }
+        }
+
+        val MIGRATION_26_27 = object : Migration(26, 27) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE replace_rule ADD COLUMN matchSimplified INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_25_26 = object : Migration(25, 26) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE book ADD COLUMN customCoverPath TEXT")
+            }
+        }
+
+        val MIGRATION_24_25 = object : Migration(24, 25) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE book ADD COLUMN nativeChapterUrl TEXT")
+                connection.execSQL("ALTER TABLE book ADD COLUMN nativeTextHash TEXT")
+            }
+        }
+
+        val MIGRATION_23_24 = object : Migration(23, 24) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE book ADD COLUMN localFileHash TEXT")
+            }
+        }
+
         val MIGRATION_22_23 = object : Migration(22, 23) {
             override suspend fun migrate(connection: SQLiteConnection) {
                 connection.execSQL("ALTER TABLE book_source ADD COLUMN searchAt INTEGER NOT NULL DEFAULT 0")
@@ -387,6 +501,15 @@ abstract class InkwellDb : RoomDatabase() {
             MIGRATION_20_21,
             MIGRATION_21_22,
             MIGRATION_22_23,
+            MIGRATION_23_24,
+            MIGRATION_24_25,
+            MIGRATION_25_26,
+            MIGRATION_26_27,
+            MIGRATION_27_28,
+            MIGRATION_28_29,
+            MIGRATION_29_30,
+            MIGRATION_30_31,
+            MIGRATION_31_32,
         )
     }
 }

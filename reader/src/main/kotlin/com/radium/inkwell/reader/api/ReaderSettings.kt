@@ -5,16 +5,16 @@ data class ReaderSettings(
     val fontSizeSp: Float = 18f,
     /** 章节标题相对正文的倍数（legado 的标题字号）。1.0 = 与正文同大 */
     val titleScale: Float = 1.4f,
-    /** 章节标题上方的留白（dp）。让标题跟正文之间/跟页顶之间松紧可调 */
-    val titleTopSpacingDp: Float = 24f,
-    /** 顶部小标题（页眉章节名）离屏幕上边的留白（dp），独立于正文边距 */
-    val headerTopSpacingDp: Float = 24f,
+    /** 章节标题上方的留白（dp）。null 表示使用当前页眉模式的默认值。 */
+    val titleTopSpacingDp: Float? = null,
+    /** 顶部挖孔区之外的排版留白（dp）。null 表示使用当前页眉模式的默认值。 */
+    val headerTopSpacingDp: Float? = null,
     val fontId: String = FONT_SYSTEM,
     val lineSpacingMult: Float = 1.6f,
     val paragraphSpacingEm: Float = 0.6f,
     val marginHorizontalDp: Float = 24f,
     val marginVerticalDp: Float = 28f,
-    val firstLineIndentEm: Float = 2f,
+    val firstLineIndentEm: Float = DEFAULT_FIRST_LINE_INDENT_EM,
     val justify: Boolean = true,
     /** 字距（em）。0 = 字体自带的间距；中文正文稍松一点（0.05）在大屏上更透气 */
     val letterSpacingEm: Float = 0f,
@@ -23,21 +23,26 @@ data class ReaderSettings(
     /** null = 跟随系统 */
     val brightnessOverride: Float? = null,
     val keepScreenOn: Boolean = true,
-    /**
-     * 页脚是否画电池图标。默认开，和从前「进度 · 时间 · 电量」三件套一致；
-     * 关掉只少一个图标，页码和时间还在。
-     */
+    /** 页脚是否显示电量。 */
     val showBattery: Boolean = true,
+    /** 页脚右侧的电量样式，默认仅显示图标。 */
+    val batteryDisplayStyle: BatteryDisplayStyle = BatteryDisplayStyle.ICON,
     /**
-     * 正文上方画不画章节名（页眉）。关掉后页眉那条带让给正文（buildLayoutSpec 里带高给 0），约多排一行；
-     * 「头部留白」照旧，正文顶端仍然避开挖孔。默认开。
+     * 是否显示章节名页眉。默认开。
      */
     val showHeader: Boolean = true,
-    /**
-     * 正文下方画不画「页码 · 进度 · 时间 · 电量」（页脚）。关掉后页脚那条带让给正文，「下边距」照旧；
-     * [showBattery] 这时不起作用（设置里那一行也收起来）。默认开。
-     */
+    /** 正文阅读时是否常驻顶部系统状态栏。 */
+    val showStatusBar: Boolean = false,
+    /** 正文下方画不画页脚。关掉后页脚那条带让给正文，「下边距」照旧；[batteryDisplayStyle] 保留。默认开。 */
     val showFooter: Boolean = true,
+    /** 页眉左侧显示内容（默认章节名）。 */
+    val headerLeft: PageInfoItem = PageInfoItem.CHAPTER_TITLE,
+    /** 页眉右侧显示内容（默认无）。 */
+    val headerRight: PageInfoItem = PageInfoItem.NONE,
+    /** 页脚左侧显示内容（默认页码）。 */
+    val footerLeft: PageInfoItem = PageInfoItem.PAGE,
+    /** 页脚右侧显示内容（默认进度、时间与电量）。 */
+    val footerRight: PageInfoItem = PageInfoItem.PROGRESS_TIME_BATTERY,
     val volumeKeyFlip: Boolean = true,
     /**
      * 翻页时震一下。**默认关** —— 读小说是连续翻页，每页都震很烦，而且费电。
@@ -79,8 +84,61 @@ data class ReaderSettings(
     /** 当前日夜模式保存的自定义纸色，即使正在使用预设也保留。 */
     val customPaper: ReaderTheme = ReaderTheme.DEFAULT_CUSTOM,
     val bodyFontWeight: Int = FONT_WEIGHT_NORMAL,
+    /**
+     * 自定义阅读背景图片的文件名（文件在 app 的背景图目录里，见 app 层 ReaderBackgroundStore），
+     * 日/夜槽各存一份，跟自定义纸色一样由 app 层按当前日夜解析后喂进来。
+     *
+     * 只存文件名不存路径 —— 与 [FONT_FILE_PREFIX] 同理：设置会随 WebDAV 同步，路径换台机器就是死的；
+     * 本机没有这个文件时不生效，页面退回 [theme] 的纸色。null = 没设背景图。
+     * 图只盖纸面，文字颜色仍归 [theme] 管。
+     */
+    val backgroundImage: String? = null,
+    /** 隐藏系统状态栏时，允许章节页眉使用屏幕顶部的可用区域。 */
+    val raiseHeader: Boolean = false,
+    val lightweightEffects: Boolean = false,
+    /** 各内置预设调过的配色。 */
+    val paperPresets: Map<String, ReaderTheme> = emptyMap(),
+    /** 本书在阅读器里的繁体转简体开关。 */
+    val simplifyChinese: Boolean = false,
+    /** 全局对白高亮。关闭时保留上次选择的样式和颜色。 */
+    val dialogueHighlight: Boolean = false,
+    val dialogueHighlightStyle: DialogueHighlightStyle = DialogueHighlightStyle.COLOR,
+    /** 用户选择的不透明 sRGB ARGB 原色。null 表示自动，纸张适配后的颜色只用于绘制。 */
+    val dialogueHighlightColor: Int? = null,
+    /** 是否启用电子书 CSS 原书文字颜色（绘制期自适应纸色对比度，不触发重排）。 */
+    val showBookTextColor: Boolean = true,
 ) {
+    fun paperPreset(preset: ReaderTheme): ReaderTheme = paperPresets[preset.id] ?: preset
+
+    val renderedFlipAnimation: FlipAnimation
+        get() = if (lightweightEffects && flipAnimation == FlipAnimation.CURL) FlipAnimation.COVER else flipAnimation
+
+    val hasVisibleHeader: Boolean
+        get() = showHeader && (headerLeft != PageInfoItem.NONE || headerRight != PageInfoItem.NONE)
+    val hasVisibleFooter: Boolean
+        get() = showFooter && (footerLeft != PageInfoItem.NONE || footerRight != PageInfoItem.NONE)
+    val usesRaisedHeader: Boolean get() = hasVisibleHeader && !showStatusBar && raiseHeader
+    val showsTimeInChrome: Boolean
+        get() = (hasVisibleHeader && (headerLeft.usesTime || headerRight.usesTime)) ||
+            (hasVisibleFooter && (footerLeft.usesTime || footerRight.usesTime))
+    val showsBatteryInChrome: Boolean
+        get() = (hasVisibleHeader && (headerLeft.usesBattery || headerRight.usesBattery)) ||
+            (hasVisibleFooter && (footerLeft.usesBattery || footerRight.usesBattery))
+    val hasCustomPageInfo: Boolean
+        get() = !showHeader || !showFooter || raiseHeader ||
+            headerLeft != PageInfoItem.CHAPTER_TITLE ||
+            headerRight != PageInfoItem.NONE ||
+            footerLeft != PageInfoItem.PAGE ||
+            footerRight != PageInfoItem.PROGRESS_TIME_BATTERY ||
+            batteryDisplayStyle != BatteryDisplayStyle.ICON
+    val effectiveHeaderTopSpacingDp: Float
+        get() = headerTopSpacingDp ?: if (usesRaisedHeader) 8f else 12f
+    val effectiveTitleTopSpacingDp: Float
+        get() = titleTopSpacingDp ?: if (usesRaisedHeader) 0f else 12f
+
     companion object {
+        const val DEFAULT_FIRST_LINE_INDENT_EM = 0f
+
         /** 字号上下限（sp）。面板的滑轨、双指缩放都夹在这个范围里 */
         const val FONT_SIZE_MIN = 12f
         const val FONT_SIZE_MAX = 32f
@@ -112,6 +170,39 @@ data class ReaderSettings(
             FONT_MONO to "等宽",
         )
     }
+}
+
+enum class DialogueHighlightStyle(val label: String) {
+    COLOR("变色"),
+    WAVE("波浪线"),
+    BOTH("叠加"),
+}
+
+enum class BatteryDisplayStyle(val label: String) {
+    ICON("仅图标"),
+    PERCENT_INSIDE("百分比在图标内"),
+    PERCENT_OUTSIDE("百分比在图标外"),
+    PERCENT_ONLY("仅百分比"),
+}
+
+/** 页眉/页脚单个槽位可显示的信息项，四个槽位共享同一套选项并支持自由组合。 */
+enum class PageInfoItem(
+    val label: String,
+    val usesTime: Boolean = false,
+    val usesBattery: Boolean = false,
+    val flexible: Boolean = false,
+) {
+    NONE("无"),
+    BOOK_TITLE("书名", flexible = true),
+    CHAPTER_TITLE("章节名", flexible = true),
+    PAGE("页码"),
+    PROGRESS("进度"),
+    PAGE_AND_PROGRESS("页码与进度"),
+    TIME("时间", usesTime = true),
+    BATTERY("电量", usesBattery = true),
+    TIME_AND_BATTERY("时间与电量", usesTime = true, usesBattery = true),
+    PROGRESS_AND_TIME("进度与时间", usesTime = true),
+    PROGRESS_TIME_BATTERY("进度、时间与电量", usesTime = true, usesBattery = true),
 }
 
 enum class FlipAnimation(val label: String) {
@@ -147,6 +238,33 @@ data class ReaderTheme(
     val footerColor: Long,
     val isDark: Boolean = false,
 ) {
+    val basePaperPreset: ReaderTheme?
+        get() = ALL.firstOrNull { it.id == id }
+
+    fun withPaperColors(background: Long, textColor: Long): ReaderTheme {
+        val automatic = withPaperBackground(background)
+        return if (automatic.textColor == textColor) automatic
+        else custom(background, textColor).copy(id = id, label = label)
+    }
+
+    fun withPaperBackground(background: Long): ReaderTheme {
+        if (background == this.background) return this
+        // 保留预设墨色，纸色改得太深或太浅时才换成对比度足够的颜色。
+        val black = 0xFF000000L
+        val white = 0xFFFFFFFFL
+        val fallback = if (contrastRatio(background, black) >= contrastRatio(background, white)) black else white
+        fun readable(color: Long, otherwise: Long) =
+            if (contrastRatio(background, color) >= MIN_SMALL_TEXT_CONTRAST) color else otherwise
+        val ink = readable(textColor, fallback)
+        return copy(
+            background = background,
+            textColor = ink,
+            titleColor = readable(titleColor, ink),
+            footerColor = readable(footerColor, readableBlend(ink, background, 0.3f)),
+            isDark = relLuminance(background) < 0.5,
+        )
+    }
+
     /**
      * 阅读页浮层里的次要文字（面板副标题、说明、计数），即 ReaderThemeScope 的 onSurfaceVariant。
      *
@@ -204,7 +322,7 @@ data class ReaderTheme(
             val dark = relLuminance(background) < 0.5
             return ReaderTheme(
                 id = CUSTOM_ID,
-                label = "自定义",
+                label = "我的配色",
                 background = background,
                 textColor = textColor,
                 titleColor = blend(textColor, if (dark) 0xFFFFFFFF else 0xFF000000, 0.18f),

@@ -8,14 +8,11 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
@@ -32,9 +29,11 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.webkit.WebViewCompat
 import com.radium.inkwell.core.source.SourceHttpClient
 import com.radium.inkwell.core.source.SourceLoginForm
-import com.radium.inkwell.data.source.WebViewNetworkGuard
+import com.radium.inkwell.data.source.GuardedWebViewClient
+import com.radium.inkwell.data.source.WEB_RENDERER_ERROR
 import com.radium.inkwell.core.source.sourceOrigin
 import com.radium.inkwell.data.source.sourceLoginHttpUrl
+import com.radium.inkwell.ui.components.AppIcons
 import com.radium.inkwell.ui.components.AppScaffold
 import com.radium.inkwell.ui.components.AppSnackbarHost
 import com.radium.inkwell.ui.components.AppDropdownMenu
@@ -56,9 +55,6 @@ import org.json.JSONTokener
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.SnackbarHostState
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.basic.Check
-import top.yukonga.miuix.kmp.icon.extended.More
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
@@ -120,6 +116,7 @@ internal fun SourceLoginBrowser(
     var desktopMode by remember(page) { mutableStateOf(page.desktopMode) }
     var menuOpen by remember(page) { mutableStateOf(false) }
     var webView by remember(page, desktopMode) { mutableStateOf<WebView?>(null) }
+    var rendererGone by remember(page, desktopMode) { mutableStateOf(false) }
     var currentUrl by remember(page, desktopMode) { mutableStateOf(page.url) }
     var ready by remember(page, desktopMode) { mutableStateOf(false) }
     var pageError by remember(page, desktopMode) { mutableStateOf<String?>(null) }
@@ -136,6 +133,7 @@ internal fun SourceLoginBrowser(
         if (view != null && view.canGoBack()) view.goBack() else onBack()
     }
     AppScaffold(
+        avoidIme = true,
         blurBars = false,
         topBar = {
             AppToolbar(
@@ -161,11 +159,11 @@ internal fun SourceLoginBrowser(
                             }
                         }
                     }) {
-                        Icon(MiuixIcons.Basic.Check, contentDescription = "完成")
+                        Icon(AppIcons.Ok, contentDescription = "完成")
                     }
                     Box {
                         AppIconButton(onClick = { menuOpen = true }) {
-                            Icon(MiuixIcons.More, contentDescription = "网页选项")
+                            Icon(AppIcons.More, contentDescription = "网页选项")
                         }
                         AppDropdownMenu(
                             expanded = menuOpen,
@@ -195,9 +193,9 @@ internal fun SourceLoginBrowser(
         },
         snackbarHost = { AppSnackbarHost(snackbar) },
     ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
+        Box(Modifier.fillMaxSize().padding(padding)) {
             // 从登录入口重开，站点才能按新 UA 选路由。Profile 继续使用这个来源自己的会话。
-            key(page, desktopMode) {
+            if (!rendererGone) key(page, desktopMode) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { context ->
@@ -211,14 +209,17 @@ internal fun SourceLoginBrowser(
                             // 默认和抓取同一个 UA，供绑定 UA 的会话使用。
                             settings.userAgentString = if (desktopMode) SourceHttpClient.LEGADO_UA else page.userAgent
                             settings.displayZoomControls = false
-                            webViewClient = object : WebViewClient() {
-                                private val guard = WebViewNetworkGuard()
-
-                                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-                                    guard.intercept(request)
-
+                            webViewClient = object : GuardedWebViewClient({ failed ->
+                                if (webView === failed) {
+                                    webView = null
+                                    ready = false
+                                    httpStatus = null
+                                    pageError = null
+                                    rendererGone = true
+                                }
+                            }) {
                                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                                    guard.blocksNavigation(request) ||
+                                    super.shouldOverrideUrlLoading(view, request) ||
                                         (request.isForMainFrame && request.url.toString().sourceLoginHttpUrl() == null)
 
                                 override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
@@ -264,17 +265,16 @@ internal fun SourceLoginBrowser(
                         view.visibility = if (pageError == null) View.VISIBLE else View.INVISIBLE
                     },
                     onRelease = { view ->
-                        webView = null
-                        view.stopLoading()
+                        if (webView === view) webView = null
                         view.destroy()
                     },
                 )
             }
-            pageError?.let { error ->
+            (if (rendererGone) WEB_RENDERER_ERROR else pageError)?.let { error ->
                 ErrorState(
                     message = error,
                     modifier = Modifier.background(MiuixTheme.colorScheme.surface).blockTouchesBelow(),
-                    onRetry = ::reload,
+                    onRetry = if (rendererGone) ({ rendererGone = false }) else ::reload,
                 )
             }
         }

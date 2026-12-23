@@ -17,8 +17,79 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/** v1 夹具取自 be399b89 的三个实体；实际执行应用注册的整条迁移，再与 Room 导出的 v23 结构核对。 */
+/** v1 夹具取自 be399b89 的三个实体，再核对 Room 导出的最新结构。 */
 class MigrationChainTest {
+    private val currentVersion = 32
+
+    @Test fun `upgraded bookmarks deduplicate ranges independently per book and chapter`() = runBlocking {
+        BundledSQLiteDriver().open(":memory:").use { db ->
+            InkwellDb.MIGRATION_29_30.migrate(db)
+            db.execSQL("""
+                INSERT OR IGNORE INTO bookmark
+                (id, bookId, chapterIndex, chapterUrl, chapterTitle, charOffset, endOffset, excerpt, createdAt)
+                VALUES
+                    ('page', 'a', 1, '', '渡口', 3, 3, '春水', 10),
+                    ('duplicate', 'a', 1, '', '渡口', 3, 3, '春水一涨', 20),
+                    ('quote', 'a', 1, '', '渡口', 3, 5, '春水', 30),
+                    ('next', 'a', 2, '', '归途', 3, 3, '归途', 40),
+                    ('other', 'b', 1, '', '渡口', 3, 3, '春水', 50)
+            """.trimIndent())
+            val ids = db.prepare("SELECT id FROM bookmark ORDER BY createdAt").use { st ->
+                buildList { while (st.step()) add(st.getText(0)) }
+            }
+            assertEquals(listOf("page", "quote", "next", "other"), ids)
+        }
+    }
+
+    /**
+     * 本地旧版 DB 29 是另一条线：bookmarks/notes 已建、book 缺上游 28/29 的两列。
+     * 29→30 的守卫式补列 + 30→31/31→32 的 IF NOT EXISTS 必须让它无损对齐到 32。
+     */
+    @Test fun `local v29 with sync bookmarks and notes upgrades to current without data loss`() = runBlocking {
+        BundledSQLiteDriver().open(":memory:").use { db ->
+            // 只建迁移会碰到的表：book（无 customTitle/pendingChapterTitle）+ bookmarks + notes
+            db.execSQL("CREATE TABLE book (id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL)")
+            db.execSQL("INSERT INTO book (id, title) VALUES ('b1', '旧书')")
+            db.execSQL(
+                "CREATE TABLE `bookmarks` (`id` TEXT NOT NULL, `bookId` TEXT NOT NULL, " +
+                    "`chapterIndex` INTEGER NOT NULL, `charOffset` INTEGER NOT NULL, `chapterTitle` TEXT NOT NULL, " +
+                    "`excerpt` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                    "`deletedAt` INTEGER, PRIMARY KEY(`id`))",
+            )
+            db.execSQL("CREATE INDEX `idx_bookmarks_bookId` ON `bookmarks` (`bookId`)")
+            db.execSQL(
+                "INSERT INTO bookmarks VALUES ('m1', 'b1', 3, 128, '第三章', '摘录', 100, 200, NULL)",
+            )
+            db.execSQL(
+                "CREATE TABLE `notes` (`id` TEXT NOT NULL, `bookId` TEXT NOT NULL, " +
+                    "`chapterIndex` INTEGER NOT NULL, `charOffsetStart` INTEGER NOT NULL, `charOffsetEnd` INTEGER NOT NULL, " +
+                    "`chapterTitle` TEXT NOT NULL, `excerpt` TEXT NOT NULL, `noteText` TEXT NOT NULL, " +
+                    "`createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                    "`deletedAt` INTEGER, PRIMARY KEY(`id`))",
+            )
+            db.execSQL("CREATE INDEX `idx_notes_bookId` ON `notes` (`bookId`)")
+            db.execSQL(
+                "INSERT INTO notes VALUES ('n1', 'b1', 3, 10, 20, '第三章', '摘录', '我的笔记', 100, 200, NULL)",
+            )
+            InkwellDb.MIGRATION_29_30.migrate(db)
+            InkwellDb.MIGRATION_30_31.migrate(db)
+            InkwellDb.MIGRATION_31_32.migrate(db)
+            val cols = db.prepare("PRAGMA table_info(`book`)").use { st ->
+                buildSet { while (st.step()) add(st.getText(1)) }
+            }
+            assertTrue("customTitle" in cols && "pendingChapterTitle" in cols)
+            db.prepare("SELECT excerpt FROM bookmarks WHERE id = 'm1'").use { st ->
+                assertTrue(st.step()); assertEquals("摘录", st.getText(0))
+            }
+            db.prepare("SELECT noteText FROM notes WHERE id = 'n1'").use { st ->
+                assertTrue(st.step()); assertEquals("我的笔记", st.getText(0))
+            }
+            db.prepare("SELECT COUNT(*) FROM bookmark").use { st ->
+                assertTrue(st.step()); assertEquals(0L, st.getLong(0))
+            }
+        }
+    }
+
     private fun SQLiteConnection.seedV1() {
         execSQL("""CREATE TABLE book (
             id TEXT NOT NULL PRIMARY KEY, type INTEGER NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL,
@@ -42,12 +113,12 @@ class MigrationChainTest {
         execSQL("INSERT INTO book_source VALUES ('legacy', '旧格式来源', 1, 0, '{}', 100)")
     }
 
-    @Test fun `v1 through current schema keeps book chapter progress and subscription data`() = runBlocking {
+    @Test fun `v1 through current schema keeps reading data subscriptions and replacement rules`() = runBlocking {
         BundledSQLiteDriver().open(":memory:").use { db ->
             db.seedV1()
             val chain = InkwellDb.ALL_MIGRATIONS
-            assertEquals((1 until 23).toList(), chain.map { it.startVersion })
-            assertEquals((2..23).toList(), chain.map { it.endVersion })
+            assertEquals((1 until currentVersion).toList(), chain.map { it.startVersion })
+            assertEquals((2..currentVersion).toList(), chain.map { it.endVersion })
             chain.forEach { migration ->
                 if (migration.startVersion == 22) {
                     db.execSQL("""
@@ -58,11 +129,30 @@ class MigrationChainTest {
                     """.trimIndent())
                 }
                 migration.migrate(db)
+                if (migration.endVersion == 8) {
+                    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bookmark'").use {
+                        assertFalse(it.step())
+                    }
+                }
                 if (migration.endVersion == 9) {
                     db.execSQL("INSERT INTO rss_source (id, name, json, groupName, icon, sortOrder) VALUES ('rss', '订阅', '{}', '技术', 'icon.png', 7)")
                 }
+                if (migration.endVersion == 21) {
+                    db.execSQL("""
+                        INSERT INTO rss_article
+                        (feed, articleKey, sourceId, title, link, description, pubTime, firstSeenAt, lastSeenAt, position, readAt)
+                        VALUES ('feed', 'a', 'rss', '旧文章', 'https://example.com/a', '旧正文', 10, 20, 30, 0, 40)
+                    """.trimIndent())
+                }
+                if (migration.endVersion == 26) {
+                    db.execSQL("""
+                        INSERT INTO replace_rule (id, name, pattern, replacement, isRegex, scope, bookId, enabled, sortOrder, updatedAt, deleted)
+                        VALUES ('rule', '旧规则', '著', '', 0, '', 'local', 1, 0, 100, 0)
+                    """.trimIndent())
+                }
             }
-            db.prepare("SELECT localPath, readChapterIndex, readCharOffset, readAt, inShelf, removedFromShelf FROM book WHERE id = 'local'").use {
+            db.prepare("SELECT localPath, readChapterIndex, readCharOffset, readAt, inShelf, removedFromShelf, " +
+                "localFileHash, nativeChapterUrl, nativeTextHash, customCoverPath, customTitle, title FROM book WHERE id = 'local'").use {
                 assertTrue(it.step())
                 assertEquals("/books/kept.txt", it.getText(0))
                 assertEquals(42L, it.getLong(1))
@@ -70,6 +160,12 @@ class MigrationChainTest {
                 assertEquals(123456L, it.getLong(3))
                 assertEquals(1L, it.getLong(4))
                 assertEquals(0L, it.getLong(5))
+                assertTrue(it.isNull(6))
+                assertTrue(it.isNull(7))
+                assertTrue(it.isNull(8))
+                assertTrue(it.isNull(9))
+                assertTrue(it.isNull(10))
+                assertEquals("旧书", it.getText(11))
             }
             db.prepare("SELECT title, start, end, isCached FROM chapter WHERE bookId = 'local' AND `index` = 42").use {
                 assertTrue(it.step())
@@ -85,6 +181,11 @@ class MigrationChainTest {
                 assertEquals(7L, it.getLong(2))
                 assertEquals(0L, it.getLong(3))
             }
+            db.prepare("SELECT description, readAt FROM rss_article WHERE feed = 'feed' AND articleKey = 'a'").use {
+                assertTrue(it.step())
+                assertEquals("旧正文", it.getText(0))
+                assertEquals(40L, it.getLong(1))
+            }
             // v11→12 是已发布的来源格式切换，明确清空旧格式来源；这不是本轮新增的数据删除。
             db.prepare("SELECT COUNT(*) FROM book_source WHERE id = 'legacy'").use {
                 assertTrue(it.step())
@@ -95,21 +196,26 @@ class MigrationChainTest {
                 assertEquals("藏书", it.getText(0))
                 assertEquals(listOf(8L, 500L, 2L, 0L, 0L), (1..5).map(it::getLong))
             }
+            db.prepare("SELECT pattern, matchSimplified FROM replace_rule WHERE id = 'rule'").use {
+                assertTrue(it.step())
+                assertEquals("著", it.getText(0))
+                assertEquals(0L, it.getLong(1))
+            }
             db.validateCurrentSchema()
         }
     }
 
     private fun SQLiteConnection.validateCurrentSchema() {
-        val schema = Json.parseToJsonElement(File("schemas/com.radium.inkwell.data.db.InkwellDb/23.json").readText())
+        val schema = Json.parseToJsonElement(File("schemas/com.radium.inkwell.data.db.InkwellDb/$currentVersion.json").readText())
             .jsonObject.getValue("database").jsonObject
-        assertEquals(23, schema.getValue("version").jsonPrimitive.int)
+        assertEquals(currentVersion, schema.getValue("version").jsonPrimitive.int)
         val entities = schema.getValue("entities").jsonArray.map { it.jsonObject }
         val expectedTables = entities.map { it.string("tableName") }.toSet()
         val actualTables = prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").use { st ->
             buildSet { while (st.step()) add(st.getText(0)) }
         }
         assertEquals(expectedTables, actualTables)
-        assertFalse("bookmark" in actualTables)
+        assertTrue("bookmark" in actualTables)
         entities.forEach { entity ->
             val table = entity.string("tableName")
             val pk = entity.getValue("primaryKey").jsonObject.getValue("columnNames").jsonArray.map { it.jsonPrimitive.content }

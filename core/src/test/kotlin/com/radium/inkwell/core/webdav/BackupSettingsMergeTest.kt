@@ -66,6 +66,19 @@ class BackupSettingsMergeTest {
         assertEquals("22.0", m.mergedReaderSettings?.values?.get("font_size_sp"))
     }
 
+    @Test fun `per-book typography merges independently of shared settings`() {
+        val a = BackupBookLayout(100, "A")
+        val oldB = BackupBookLayout(100, "B")
+        val disabledB = BackupBookLayout(200, "B disabled")
+        val c = BackupBookLayout(90, "C")
+        val local = payload(reader = BackupSettings(300, mapOf("shared" to "local"), mapOf("a" to a, "b" to oldB)))
+        val remote = payload(reader = BackupSettings(50, mapOf("shared" to "remote"), mapOf("b" to disabledB, "c" to c)))
+
+        val merged = BackupMerger.merge(local, remote)
+        assertEquals(mapOf("shared" to "local"), merged.readerSettings?.values)
+        assertEquals(mapOf("a" to a, "b" to disabledB, "c" to c), merged.mergedReaderSettings?.bookLayouts)
+    }
+
     @Test
     fun `净化规则逐条按时间戳合并`() {
         val local = payload(
@@ -86,6 +99,32 @@ class BackupSettingsMergeTest {
         assertEquals("新", m.replaceRules.first { it.id == "a" }.name)
         // 需要写回本地的只有：被远端更新的 a、本地没有的 c
         assertEquals(setOf("a", "c"), m.changedReplaceRules.map { it.id }.toSet())
+    }
+
+    @Test
+    fun `旧客户端停用简体匹配规则时保留匹配词`() {
+        val rule = BackupReplaceRule(id = "a", name = "净化", pattern = "", simplifiedPattern = "着", updatedAt = 100)
+        val legacy = rule.copy(simplifiedPattern = null, enabled = false, updatedAt = 200)
+        val merged = BackupMerger.merge(payload(rules = listOf(rule)), payload(rules = listOf(legacy)))
+        assertEquals(legacy.copy(simplifiedPattern = "着"), merged.changedReplaceRules.single())
+    }
+
+    @Test fun `upgraded client repairs its empty rule before uploading and subsequent merges are stable`() {
+        val complete = BackupReplaceRule(id = "a", name = "净化", pattern = "", simplifiedPattern = "着", updatedAt = 100)
+        val remote = payload(rules = listOf(complete))
+        for (placeholder in listOf(
+            complete.copy(simplifiedPattern = null),
+            complete.copy(simplifiedPattern = null, enabled = false, deleted = true, updatedAt = 200),
+        )) {
+            val repaired = placeholder.copy(simplifiedPattern = "着")
+            val merged = BackupMerger.merge(payload(rules = listOf(placeholder)), remote)
+            assertEquals(listOf(repaired), merged.replaceRules)
+            assertEquals(listOf(repaired), merged.changedReplaceRules)
+            val next = BackupMerger.merge(payload(rules = listOf(repaired)), payload(rules = merged.replaceRules))
+            assertTrue(next.changedReplaceRules.isEmpty())
+        }
+        val edited = complete.copy(pattern = "原文", simplifiedPattern = null, updatedAt = 101)
+        assertEquals(listOf(edited), BackupMerger.merge(payload(rules = listOf(edited)), remote).replaceRules)
     }
 
     /**

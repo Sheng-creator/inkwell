@@ -18,6 +18,7 @@ import kotlinx.coroutines.withTimeout
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -26,6 +27,24 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class SourceLoginSessionsTest {
+    @Test
+    fun changingSourceSettingsForgetsTheLastSearchOrigin() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val id = UUID.randomUUID().toString()
+        val sessions = SourceLoginSessions(context)
+        val origin = "https://books.example/"
+        try {
+            sessions.write(id, SourceSessionKey.VARIABLE, "server-1")
+            sessions.write(id, SourceSessionKey.SEARCH_ORIGIN, origin)
+            sessions.write(id, SourceSessionKey.VARIABLE, "server-1")
+            assertEquals(origin, SourceLoginSessions(context).read(id, SourceSessionKey.SEARCH_ORIGIN))
+            sessions.write(id, SourceSessionKey.VARIABLE, "server-2")
+            assertNull(SourceLoginSessions(context).read(id, SourceSessionKey.SEARCH_ORIGIN))
+        } finally {
+            sessions.writeAll(id, mapOf(SourceSessionKey.VARIABLE to null, SourceSessionKey.SEARCH_ORIGIN to null))
+        }
+    }
+
     @Test
     @SuppressLint("SetJavaScriptEnabled")
     fun webLoginCookieIsAvailableOnlyToTheSourceThatFinishedLogin() = runBlocking {
@@ -75,8 +94,15 @@ class SourceLoginSessionsTest {
             withContext(Dispatchers.Main) {
                 webView.destroy()
                 val profiles = ProfileStore.getInstance()
-                profiles.deleteProfile(firstProfile)
-                profiles.deleteProfile(secondProfile)
+                // 当前进程加载过的 Profile 可能仍在使用，不能立即删除。清空这次样本的
+                // Cookie，空 Profile 由下次启动的 SourceLoginSessions.prune 回收。
+                for (name in listOf(firstProfile, secondProfile)) {
+                    val manager = profiles.getProfile(name)?.cookieManager ?: continue
+                    val cleared = CompletableDeferred<Unit>()
+                    manager.removeAllCookies { cleared.complete(Unit) }
+                    withTimeout(5_000) { cleared.await() }
+                    assertTrue(manager.getCookie(url.toString()).isNullOrEmpty())
+                }
             }
         }
     }

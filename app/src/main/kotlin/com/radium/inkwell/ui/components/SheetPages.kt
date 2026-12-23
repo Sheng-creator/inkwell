@@ -26,7 +26,9 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.heading
@@ -52,7 +54,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  * 不在过渡里：第一帧就整个冒出来、把内容往下顶一行，内容却还在慢慢淡入 —— 两样不同步，被指出「动画割裂」。
  * 所以二级页的标题行（[SheetPageHeader]）是页面自己的第一行，跟着整页一起滑；面板自己不再有标题行。
  *
- * - **不淡入淡出、不回弹**：spring 同整页转场（[Motion.PAGE_ENTER_STIFFNESS] / [Motion.PAGE_EXIT_STIFFNESS]）；
+ * - **不淡入淡出、不回弹**：默认用整页转场的 spring（[Motion.PAGE_ENTER_STIFFNESS] / [Motion.PAGE_EXIT_STIFFNESS]）；
  *   侧滑跟手、以及松手后补完或弹回的那一段用线性（同 [Motion.PREDICTIVE_BACK_MS]），理由见 [Motion]。
  * - **两个位移自己驱动**（两个 [Animatable]），不走 AnimatedContent：被打断时（刚推进来又返回、侧滑到一半松手）
  *   Animatable 带着当前速度掉头；AnimatedContent 换目标时内置 slide 会换成它自己的默认 spring（见 ui/nav/PageSlide.kt）。
@@ -66,6 +68,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  * 侧滑跟手要靠系统把手势进度送进面板窗口（Android 14 起）；拿不到进度时松手照样返回，只是走点 ‹ 时那段 spring。
  *
  * @param onBack 回到 [root]：调用方把 [page] 换成 [root]。返回键、侧滑和标题行的 ‹ 都走它
+ * @param linearSlide 点按进出也用线性位移。目录面板的两个页面由此全程以同一进度横滑。
  */
 @Composable
 fun <T> SheetPages(
@@ -75,6 +78,7 @@ fun <T> SheetPages(
     background: Color,
     modifier: Modifier = Modifier,
     wrapContentHeight: Boolean = false,
+    linearSlide: Boolean = false,
     content: @Composable (T) -> Unit,
 ) {
     val animate = animationsEnabled()
@@ -116,11 +120,11 @@ fun <T> SheetPages(
     }
     LaunchedEffect(page) {
         if (page == root) {
-            settle(subX, rootX, toSub = false, linear = gesture.active, animate = animate, width = width)
+            settle(subX, rootX, toSub = false, linear = linearSlide || gesture.active, animate = animate, width = width)
             leaving = null
         } else {
             leaving = page
-            settle(subX, rootX, toSub = true, linear = false, animate = animate, width = width)
+            settle(subX, rootX, toSub = true, linear = linearSlide, animate = animate, width = width)
         }
         gesture.active = false
     }
@@ -128,20 +132,39 @@ fun <T> SheetPages(
     // 二级页完全盖住时一级页移出组合；只在「盖没盖住」翻转时重组，不是每一帧
     val covered by remember { derivedStateOf { subX.value <= 0f } }
     val rootShown = shownSub == null || !covered
+    val isGlass = LocalPopupGlass.current != null
     val pageSize = if (wrapContentHeight) Modifier.fillMaxWidth() else Modifier.fillMaxSize()
     Box(modifier.clipToBounds()) {
         if (rootShown) {
             Box(
-                pageSize
-                    .graphicsLayer { translationX = rootX.value * size.width },
-            ) { content(root) }
+                pageSize.then(
+                    if (isGlass && shownSub != null) {
+                        // 玻璃态下两页共用底层磨砂，不能靠实色底遮挡，也不能交叉透明（会叠字拖影）：
+                        // 在容器坐标系里把一级页严格裁在二级页左沿之外，两页像素区间完全互斥。
+                        Modifier.drawWithContent {
+                            val splitX = (subX.value * size.width).coerceIn(0f, size.width)
+                            if (splitX > 0f) {
+                                clipRect(right = splitX) {
+                                    this@drawWithContent.drawContent()
+                                }
+                            }
+                        }
+                    } else {
+                        Modifier
+                    },
+                ),
+            ) {
+                Box(
+                    pageSize.graphicsLayer { translationX = rootX.value * size.width },
+                ) { content(root) }
+            }
         }
         if (shownSub != null) {
             key(shownSub) {
                 Box(
                     pageSize
                         .graphicsLayer { translationX = subX.value * size.width }
-                        .then(if (rootShown) Modifier.background(background) else Modifier),
+                        .then(if (rootShown && !isGlass) Modifier.background(background) else Modifier),
                 ) { content(shownSub) }
             }
         }
@@ -196,6 +219,10 @@ private suspend fun settle(
 ) = coroutineScope {
     val subTarget = if (toSub) 0f else 1f
     val rootTarget = if (toSub) ROOT_SHIFT else 0f
+    // 同级页签互切时两页都已在目标位置，无需再启动两段相同位置的动画。
+    if (!subX.isRunning && !rootX.isRunning && subX.value == subTarget && rootX.value == rootTarget) {
+        return@coroutineScope
+    }
     val remaining = abs(subX.value - subTarget)
     fun spec(entering: Boolean): AnimationSpec<Float> = when {
         !animate -> snap()
